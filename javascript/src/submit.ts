@@ -236,19 +236,15 @@ export class SubmitEngine {
     return value;
   }
 
-  async buildTransaction(source: string, operation: xdr.Operation, window?: { close: number; maxTime: number }): Promise<Transaction> {
-    return this.build(await this.server.getAccount(source), operation, window);
+  async buildTransaction(source: string, operation: xdr.Operation): Promise<Transaction> {
+    return this.build(await this.server.getAccount(source), operation);
   }
 
-  private build(account: Account, operation: xdr.Operation, window?: { close: number; maxTime: number }): Transaction {
+  private build(account: Account, operation: xdr.Operation): Transaction {
     const builder = new TransactionBuilder(account, {
       fee: this.baseFee,
       networkPassphrase: this.passphrase,
     }).addOperation(operation);
-    if (window) {
-      const max = this.timeoutSeconds ? Math.min(window.maxTime, window.close + this.timeoutSeconds) : window.maxTime;
-      return builder.setTimebounds(0, max).build();
-    }
     return builder.setTimeout(this.timeoutSeconds ?? TimeoutInfinite).build();
   }
 
@@ -317,18 +313,17 @@ export class SubmitEngine {
     source: string,
     buildOperation: () => xdr.Operation,
     signer?: Signer,
-    window?: { close: number; maxTime: number },
   ): Promise<{ transaction: Transaction; ledger: number }> {
     // Freeze the call and auth before awaiting RPC. Restoration must retry
     // this same authorization even if a caller mutates its original arrays.
     const operationXdr = buildOperation().toXDR();
     const operation = () => xdr.Operation.fromXDR(operationXdr);
-    let tx = await this.buildTransaction(source, operation(), window);
+    let tx = await this.buildTransaction(source, operation());
     let simulation = await this.server.simulateTransaction(tx, undefined, "enforce");
 
     if (rpc.Api.isSimulationRestore(simulation) && signer) {
       await this.restore(source, simulation, signer);
-      tx = await this.buildTransaction(source, operation(), window);
+      tx = await this.buildTransaction(source, operation());
       simulation = await this.server.simulateTransaction(tx, undefined, "enforce");
     }
 
@@ -391,7 +386,7 @@ export class SubmitEngine {
   ): Promise<void> {
     const restoreTx = await this.buildRestoreTransaction(source, simulation);
     const signed = await signTransaction(signer, restoreTx, this.passphrase);
-    await this.submit(signed);
+    await this.submitSigned(signed);
   }
 
   private async buildRestoreTransaction(
@@ -450,14 +445,14 @@ export class SubmitEngine {
     let signed = await signTransaction(signer, tx, this.passphrase);
     for (const delay of SubmitEngine._badSeqDelaysMs) {
       try {
-        return await this.submit(signed);
+        return await this.submitSigned(signed);
       } catch (error) {
         if (!(error instanceof BadSeqRejection)) throw error;
         await sleep(delay);
         signed = await this.resignWithFreshSequence(signed, signer);
       }
     }
-    return this.submit(signed);
+    return this.submitSigned(signed);
   }
 
   private async resignWithFreshSequence(signed: Transaction, signer: Signer): Promise<Transaction> {
@@ -476,7 +471,7 @@ export class SubmitEngine {
     return signTransaction(signer, new Transaction(updated, this.passphrase), this.passphrase);
   }
 
-  private async submit(signed: Transaction): Promise<ConfirmedTx> {
+  async submitSigned(signed: Transaction): Promise<ConfirmedTx> {
     for (let attempt = 0; ; attempt++) {
       try {
         return await this.sendAndPoll(signed);

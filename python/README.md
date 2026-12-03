@@ -319,6 +319,32 @@ valid-after ledger is in the future. The allowance horizon must satisfy the
 network's current allowance limit and cover the order. Annual orders are not
 supported by the agreed one-signature flow.
 
+## Market and DAO voting
+
+Configure the contract addresses for your selected network. Market votes replace one lane at a time.
+A share of 2,500 basis points assigns 25% of that lane's voting power to a market.
+
+```python
+voting = aqua.voting(market=market_id, dao=dao_id, upvote=upvote_id, aqua_token=aqua_id)
+envelope_xdr = voting.build_market_vote("Own", [([asset_a, asset_b], 2500)])
+allocations = voting.allocations(account_id, "Incoming")
+```
+
+Builders return unsigned envelope XDR with the wallet's chosen signing period. After approval,
+call `aqua.submit_signed_transaction(signed_xdr)`. If voting state changes during signing, the
+submission can raise `StaleSimulationError`. Prepare a fresh vote for wallet approval.
+
+For proposal creation, edits and booking, supply the
+expected AQUA deposit in token base units. For a DAO ballot, read the proposal's voting start,
+resolve the source hint and read the available power before choosing the three amounts.
+
+```python
+proposal = voting.proposal(proposal_id)
+hint = voting.find_source_hint(account_id, proposal["voting_starts"])
+limit = voting.ballot_limit(account_id, proposal_id, hint)
+envelope_xdr = voting.build_ballot(proposal_id, limit["base"] + limit["added"], 0, 0, hint)
+```
+
 ## Split swaps
 
 An exact-input swap that the backend splits across routes runs as one call to

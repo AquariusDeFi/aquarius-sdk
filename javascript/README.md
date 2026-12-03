@@ -483,10 +483,11 @@ Each of the `"Own"` and `"Incoming"` lanes accepts up to eight markets and
 `buildMarketUnvote(lane)` to clear it. A market hash from `allocations` can
 be passed to `marketAssets` to resolve its asset addresses. Market builders
 check the simulation ledger against the lane and shared pair heads. A write in
-that close causes another simulation after the next close. Market envelopes
-expire by Sunday 23:59:59 UTC, including for wallets configured with infinite
-timeouts. During the final five seconds of the week and at Monday 00:00:00 UTC,
-the builder waits for a later close. Rebuild an expired envelope before signing.
+that close causes another simulation after the next close. The wallet chooses the signing
+period, including an unbounded one. Submit wallet-signed XDR with
+`client.submitSignedTransaction(xdr)`. If voting state changes while the wallet holds the
+transaction, a failed submission can raise `StaleSimulationError`. Prepare a fresh vote and
+ask the wallet to approve it again.
 
 ```ts
 const createXdr = await voting.buildProposal(0, contentHash, [], createDeposit);

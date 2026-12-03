@@ -4,6 +4,7 @@ Swaps (quote/execute in both modes), pools, liquidity, and rewards,
 with trustline and friendbot helpers, typed errors, and escape hatches.
 """
 
+from .voting import VotingClient
 from .api import ApiClient, ParsedRoute, parse_find_path_response
 from .assets import XLM, Asset
 from .client import AquariusClient, ProviderFeeConfig, Quote, Receipt
@@ -78,6 +79,7 @@ from .resource_retry import PreparedSwapWithBudget, SwapResourceRetryEvent, prep
 __version__ = "0.7.0a5"
 
 __all__ = [
+    "VotingClient",
     "sell_amount_to_raw",
     "SwapResourceLimits",
     "SwapInvocation",

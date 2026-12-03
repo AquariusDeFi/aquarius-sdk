@@ -1,6 +1,6 @@
 import { Buffer } from "buffer";
 
-import { Address, Asset as StellarAsset, Keypair, Operation, Transaction, hash, nativeToScVal, scValToNative, rpc, xdr } from "@stellar/stellar-sdk";
+import { Address, Asset as StellarAsset, Keypair, Operation, Transaction, TransactionBuilder, hash, nativeToScVal, scValToNative, rpc, xdr } from "@stellar/stellar-sdk";
 
 import { ApiClient, FindPathResponse, HTTP_TIMEOUT_MS, parseFindPathResponse, ParsedRoute } from "./api.js";
 import { Asset } from "./assets.js";
@@ -309,6 +309,15 @@ export class AquariusClient {
   }
 
   // -- reads (no signer required) --------------------------------------------
+
+  /** Submit the exact envelope approved by a wallet and wait for confirmation. */
+  async submitSignedTransaction(envelopeXdr: string): Promise<ConfirmedTx> {
+    const signed = TransactionBuilder.fromXDR(envelopeXdr, this.network.passphrase);
+    if (!(signed instanceof Transaction) || !signed.signatures.length) {
+      throw new AquariusError("Expected a signed transaction envelope");
+    }
+    return this.engine.submitSigned(signed);
+  }
 
   /** Current Soroban RPC ledger sequence. */
   async latestLedger(): Promise<number> {
@@ -1071,8 +1080,7 @@ export class AquariusClient {
         const source = this.requireSigner().publicKey();
         const operation = Operation.invokeContractFunction({ contract, function: method, args, auth });
         return prepareMarketVote(contract, {
-          latest: () => this.server.getLatestLedger(),
-          prepare: (close, maxTime) => this.engine.prepareAtLedger(source, () => operation, undefined, { close, maxTime }),
+          prepare: () => this.engine.prepareAtLedger(source, () => operation),
           entries: keys => this.server.getLedgerEntries(...keys),
           wait: (ledger, timeoutMs) => this.engine.waitForNextLedger(ledger, timeoutMs),
         });

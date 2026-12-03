@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 
 import { Account, Address, Keypair, SorobanDataBuilder, TransactionBuilder, rpc, scValToNative, xdr } from "@stellar/stellar-sdk";
 
-import { AquariusClient, VotingClient } from "../dist/index.js";
+import { AquariusClient, StaleSimulationError, VotingClient } from "../dist/index.js";
 
 const address = byte => Address.contract(Buffer.alloc(32, byte)).toString();
 const owner = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 1));
@@ -98,7 +99,7 @@ test("classifies market allocation and stale governance state errors", async () 
   assert.match(classifyContractCode(4025).message, /source version/);
 });
 
-function marketFixture(tips, snapshots, simulationLedgers, timeoutSeconds = "infinite") {
+function marketFixture(snapshots, simulationLedgers, timeoutSeconds = "infinite") {
   const client = new AquariusClient({
     network: "testnet", signer: owner, timeoutSeconds, resourceFeeHeadroom: 0, instructionHeadroom: 0,
   });
@@ -113,7 +114,7 @@ function marketFixture(tips, snapshots, simulationLedgers, timeoutSeconds = "inf
   const data = new SorobanDataBuilder().setResources(1000, 0, 0).setResourceFee(100)
     .setReadOnly([makeKey(contracts.market, "Revision"), pairKey])
     .setReadWrite([makeKey(contracts.upvote, "PairHead"), laneKey]).build();
-  client.server.getLatestLedger = async () => tips.shift();
+
   client.server.getAccount = async source => new Account(source, "100");
   client.server.simulateTransaction = async (tx, _, mode) => {
     assert.equal(mode, "enforce");
@@ -134,9 +135,7 @@ function marketFixture(tips, snapshots, simulationLedgers, timeoutSeconds = "inf
 }
 
 test("market builds re-simulate a shared head changed at the same close and discard a drifting snapshot", async () => {
-  const close = 1_800_000_000;
   const { client, voting, seen } = marketFixture(
-    [20, 21, 22].map((sequence, i) => ({ sequence, closeTime: String(close + i) })),
     [{ latestLedger: 20, entries: [{ lastModifiedLedgerSeq: 20 }] }, { latestLedger: 22, entries: [] },
       { latestLedger: 22, entries: [{ lastModifiedLedgerSeq: 21 }] }],
     [20, 21, 22], 90,
@@ -145,35 +144,44 @@ test("market builds re-simulate a shared head changed at the same close and disc
   const tx = TransactionBuilder.fromXDR(raw, client.network.passphrase);
   assert.deepEqual(seen.waits, [20]);
   assert.deepEqual(seen.watched, [2, 2, 2]);
-  assert.deepEqual(seen.maxTimes, [close + 90, close + 91, close + 92]);
+  assert.ok(seen.maxTimes.every(max => Math.abs(max - Date.now() / 1000 - 90) < 3));
   assert.equal(tx.signatures.length, 0);
 });
 
-test("market wallet time bounds stop before Monday; at the boundary wait for a strictly later close", async () => {
-  const monday = 345600 + 3000 * 604800;
-  const before = marketFixture([{ sequence: 10, closeTime: String(monday - 45) }],
-    [{ latestLedger: 10, entries: [] }], [10]);
-  await before.voting.buildMarketVote("Own", [{ assets: [address(8), address(9)], bps: 1250 }]);
-  assert.deepEqual(before.seen.maxTimes, [monday - 1]);
-  const after = marketFixture(
-    [monday - 2, monday, monday + 1].map((t, i) => ({ sequence: i + 20, closeTime: String(t) })),
-    [{ latestLedger: 22, entries: [] }], [22],
-  );
-  await after.voting.buildMarketUnvote("Own");
-  assert.deepEqual(after.seen.waits, [20, 21]);
-  assert.deepEqual(after.seen.maxTimes, [monday + 604800 - 1]);
+test("market voting preserves an unbounded wallet signing period", async () => {
+  const f = marketFixture([{ latestLedger: 10, entries: [] }], [10]);
+  await f.voting.buildMarketUnvote("Own");
+  assert.deepEqual(f.seen.maxTimes, [0]);
+  assert.deepEqual(f.seen.waits, []);
 });
 
 test("market preparation refuses a ledger entry without a modification ledger", async () => {
-  const f = marketFixture([{ sequence: 1, closeTime: "1800000000" }],
-    [{ latestLedger: 1, entries: [{}] }], [1]);
+  const f = marketFixture([{ latestLedger: 1, entries: [{}] }], [1]);
   await assert.rejects(() => f.voting.buildMarketUnvote("Own"), /modification ledger/);
 });
 
 test("market builds stop after repeated drift without returning an unsigned stale envelope", async () => {
   const tips = Array.from({ length: 25 }, (_, i) => ({ sequence: i + 1, closeTime: String(1800000000 + i) }));
   const snapshots = tips.map(t => ({ latestLedger: t.sequence + 1, entries: [] }));
-  const f = marketFixture(tips, snapshots, tips.map(t => t.sequence));
+  const f = marketFixture(snapshots, tips.map(t => t.sequence));
   await assert.rejects(() => f.voting.buildMarketUnvote("Own"), /kept changing/);
   assert.equal(f.seen.watched.length, 25);
+});
+
+test("signed submission reports a stale footprint without replaying the wallet signature", async () => {
+  const { client, voting } = marketFixture([{ latestLedger: 10, entries: [] }], [10], 0);
+  const tx = TransactionBuilder.fromXDR(await voting.buildMarketUnvote("Own"), client.network.passphrase);
+  assert.equal(Number(tx.timeBounds.maxTime), 0);
+  tx.sign(owner);
+  const signed = tx.toXDR();
+  const { events_xdr } = JSON.parse(readFileSync(new URL("../../testdata/diagnostic_events_footprint_withdraw.json", import.meta.url)));
+  let submissions = 0;
+  client.server.sendTransaction = async envelope => {
+    submissions++;
+    assert.equal(envelope.toXDR(), signed);
+    return { status: "PENDING", hash: "abc" };
+  };
+  client.server.pollTransaction = async () => ({ status: "FAILED", ledger: 11, diagnosticEventsXdr: events_xdr });
+  await assert.rejects(() => client.submitSignedTransaction(signed), err => err instanceof StaleSimulationError && err.txHash === "abc");
+  assert.equal(submissions, 1);
 });
