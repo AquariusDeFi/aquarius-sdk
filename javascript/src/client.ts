@@ -47,6 +47,8 @@ import {
   resolveAmounts,
   sortTokenIds,
 } from "./pool.js";
+import { prepareMarketVote } from "./market-preparation.js";
+import { VotingClient, type VotingContracts } from "./voting.js";
 import { Signer } from "./signer.js";
 import { ConfirmedTx, SubmitEngine } from "./submit.js";
 
@@ -1056,6 +1058,27 @@ export class AquariusClient {
       };
     },
   };
+
+  /** Connect market voting and governance on this network. */
+  voting(contracts: VotingContracts): VotingClient {
+    return new VotingClient(contracts, {
+      owner: () => this.requireSigner().publicKey(),
+      read: (contract, method, args) => this.readContract(contract, method, args),
+      build: (contract, method, args, auth) => {
+        if (method !== "vote_lane" && method !== "unvote_lane") {
+          return this.buildContract(contract, method, args, auth);
+        }
+        const source = this.requireSigner().publicKey();
+        const operation = Operation.invokeContractFunction({ contract, function: method, args, auth });
+        return prepareMarketVote(contract, {
+          latest: () => this.server.getLatestLedger(),
+          prepare: (close, maxTime) => this.engine.prepareAtLedger(source, () => operation, undefined, { close, maxTime }),
+          entries: keys => this.server.getLedgerEntries(...keys),
+          wait: (ledger, timeoutMs) => this.engine.waitForNextLedger(ledger, timeoutMs),
+        });
+      },
+    });
+  }
 
   // -- ICE Locker and delegation ---------------------------------------------------------
 

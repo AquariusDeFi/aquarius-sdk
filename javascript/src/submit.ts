@@ -236,18 +236,20 @@ export class SubmitEngine {
     return value;
   }
 
-  async buildTransaction(source: string, operation: xdr.Operation): Promise<Transaction> {
-    return this.build(await this.server.getAccount(source), operation);
+  async buildTransaction(source: string, operation: xdr.Operation, window?: { close: number; maxTime: number }): Promise<Transaction> {
+    return this.build(await this.server.getAccount(source), operation, window);
   }
 
-  private build(account: Account, operation: xdr.Operation): Transaction {
-    return new TransactionBuilder(account, {
+  private build(account: Account, operation: xdr.Operation, window?: { close: number; maxTime: number }): Transaction {
+    const builder = new TransactionBuilder(account, {
       fee: this.baseFee,
       networkPassphrase: this.passphrase,
-    })
-      .addOperation(operation)
-      .setTimeout(this.timeoutSeconds ?? TimeoutInfinite)
-      .build();
+    }).addOperation(operation);
+    if (window) {
+      const max = this.timeoutSeconds ? Math.min(window.maxTime, window.close + this.timeoutSeconds) : window.maxTime;
+      return builder.setTimebounds(0, max).build();
+    }
+    return builder.setTimeout(this.timeoutSeconds ?? TimeoutInfinite).build();
   }
 
   private simulationAccount(source: string): Promise<Account> {
@@ -307,16 +309,26 @@ export class SubmitEngine {
     buildOperation: () => xdr.Operation,
     signer?: Signer,
   ): Promise<Transaction> {
+    return (await this.prepareAtLedger(source, buildOperation, signer)).transaction;
+  }
+
+  /** @internal Return the exact ledger that supplied the assembled footprint. */
+  async prepareAtLedger(
+    source: string,
+    buildOperation: () => xdr.Operation,
+    signer?: Signer,
+    window?: { close: number; maxTime: number },
+  ): Promise<{ transaction: Transaction; ledger: number }> {
     // Freeze the call and auth before awaiting RPC. Restoration must retry
     // this same authorization even if a caller mutates its original arrays.
     const operationXdr = buildOperation().toXDR();
     const operation = () => xdr.Operation.fromXDR(operationXdr);
-    let tx = await this.buildTransaction(source, operation());
+    let tx = await this.buildTransaction(source, operation(), window);
     let simulation = await this.server.simulateTransaction(tx, undefined, "enforce");
 
     if (rpc.Api.isSimulationRestore(simulation) && signer) {
       await this.restore(source, simulation, signer);
-      tx = await this.buildTransaction(source, operation());
+      tx = await this.buildTransaction(source, operation(), window);
       simulation = await this.server.simulateTransaction(tx, undefined, "enforce");
     }
 
@@ -336,7 +348,7 @@ export class SubmitEngine {
       throw new AquariusError("Simulation returned no contract result");
     }
 
-    return this.assemble(tx, operation(), simulation);
+    return { transaction: await this.assemble(tx, operation(), simulation), ledger: simulation.latestLedger };
   }
 
   /** @internal Assemble fixed operations with configured resource headroom. */
