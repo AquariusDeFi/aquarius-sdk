@@ -241,13 +241,11 @@ export class SubmitEngine {
   }
 
   private build(account: Account, operation: xdr.Operation): Transaction {
-    return new TransactionBuilder(account, {
+    const builder = new TransactionBuilder(account, {
       fee: this.baseFee,
       networkPassphrase: this.passphrase,
-    })
-      .addOperation(operation)
-      .setTimeout(this.timeoutSeconds ?? TimeoutInfinite)
-      .build();
+    }).addOperation(operation);
+    return builder.setTimeout(this.timeoutSeconds ?? TimeoutInfinite).build();
   }
 
   private simulationAccount(source: string): Promise<Account> {
@@ -307,6 +305,15 @@ export class SubmitEngine {
     buildOperation: () => xdr.Operation,
     signer?: Signer,
   ): Promise<Transaction> {
+    return (await this.prepareAtLedger(source, buildOperation, signer)).transaction;
+  }
+
+  /** @internal Return the exact ledger that supplied the assembled footprint. */
+  async prepareAtLedger(
+    source: string,
+    buildOperation: () => xdr.Operation,
+    signer?: Signer,
+  ): Promise<{ transaction: Transaction; ledger: number }> {
     // Freeze the call and auth before awaiting RPC. Restoration must retry
     // this same authorization even if a caller mutates its original arrays.
     const operationXdr = buildOperation().toXDR();
@@ -336,7 +343,7 @@ export class SubmitEngine {
       throw new AquariusError("Simulation returned no contract result");
     }
 
-    return this.assemble(tx, operation(), simulation);
+    return { transaction: await this.assemble(tx, operation(), simulation), ledger: simulation.latestLedger };
   }
 
   /** @internal Assemble fixed operations with configured resource headroom. */
@@ -379,7 +386,7 @@ export class SubmitEngine {
   ): Promise<void> {
     const restoreTx = await this.buildRestoreTransaction(source, simulation);
     const signed = await signTransaction(signer, restoreTx, this.passphrase);
-    await this.submit(signed);
+    await this.submitSigned(signed);
   }
 
   private async buildRestoreTransaction(
@@ -438,14 +445,14 @@ export class SubmitEngine {
     let signed = await signTransaction(signer, tx, this.passphrase);
     for (const delay of SubmitEngine._badSeqDelaysMs) {
       try {
-        return await this.submit(signed);
+        return await this.submitSigned(signed);
       } catch (error) {
         if (!(error instanceof BadSeqRejection)) throw error;
         await sleep(delay);
         signed = await this.resignWithFreshSequence(signed, signer);
       }
     }
-    return this.submit(signed);
+    return this.submitSigned(signed);
   }
 
   private async resignWithFreshSequence(signed: Transaction, signer: Signer): Promise<Transaction> {
@@ -464,7 +471,7 @@ export class SubmitEngine {
     return signTransaction(signer, new Transaction(updated, this.passphrase), this.passphrase);
   }
 
-  private async submit(signed: Transaction): Promise<ConfirmedTx> {
+  async submitSigned(signed: Transaction): Promise<ConfirmedTx> {
     for (let attempt = 0; ; attempt++) {
       try {
         return await this.sendAndPoll(signed);

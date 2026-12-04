@@ -88,8 +88,7 @@ const PAUSED_CODES = new Set([205, 206, 207, 2139]);
 const SLIPPAGE_CODES = new Set([2005, 2006, 2020]);
 
 // Known contract error codes without a dedicated error class — the code alone
-// is opaque, so attach what it means (concentrated position management, the
-// ICE Locker).
+// is opaque, so attach what it means for the caller.
 const CONTRACT_MESSAGES: Record<number, string> = {
   212: "position not found",
   213: "insufficient liquidity",
@@ -106,6 +105,53 @@ const CONTRACT_MESSAGES: Record<number, string> = {
   2447: "lock position not found",
   2448: "lock position already withdrawn",
   2450: "lock position cannot be withdrawn yet: its unlock time has not passed or it has none",
+  3001: "market allocations exceed 100%",
+  3005: "no pairs provided",
+  3006: "no active votes",
+  3007: "pair not found",
+  3008: "invalid pair",
+  3009: "calculation not started",
+  3011: "page already processed",
+  3012: "invalid page",
+  3013: "not all pages processed",
+  3018: "more than eight markets in this lane",
+  3021: "duplicate pair",
+  3026: "unauthorized",
+  3027: "calculation expired",
+  3028: "invalid voting change",
+  3029: "invalid voting revision",
+  3030: "no voting power source for this lane",
+  3031: "funded voting history requires adapter hints",
+  3034: "invalid claim input",
+  3035: "invalid claim state",
+  3036: "claim overflow",
+  3038: "invalid history context",
+  3039: "invalid finalized generation",
+  4001: "invalid proposal type",
+  4002: "too many actions",
+  4003: "no actions for asset proposal",
+  4004: "too many active proposals",
+  4005: "proposal not found",
+  4006: "invalid status",
+  4007: "discussion too short",
+  4008: "invalid amount",
+  4009: "not proposal creator",
+  4010: "proposal expired",
+  4011: "voting not ended",
+  4012: "voting not started",
+  4013: "unauthorized",
+  4014: "no voting power",
+  4015: "reward not found",
+  4016: "reward already claimed",
+  4018: "no active vote",
+  4019: "arithmetic error",
+  4020: "invalid quorum",
+  4021: "the proposal content hash or version has changed",
+  4022: "invalid proposal action",
+  4023: "invalid legacy id",
+  4024: "invalid content version",
+  4025: "invalid source version for the proposal start",
+  4026: "ballot exceeds available voting power",
 };
 
 // The token contract reports a missing trustline in its diagnostic output.

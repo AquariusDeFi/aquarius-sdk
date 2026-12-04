@@ -305,6 +305,10 @@ class SubmitEngine:
         If simulation reports archived ledger entries, restore them first (one
         extra signed transaction), then rebuild and simulate again.
         """
+        tx, _ = self._prepare_with_simulation(source, append, signer)
+        return tx
+
+    def _prepare_with_simulation(self, source, append, signer=None):
         tx = self.build_transaction(source, append)
         fixed_operations = deepcopy(tx.transaction.operations)
         expected_operations = self._operation_xdr(tx)
@@ -337,7 +341,7 @@ class SubmitEngine:
         ):
             raise AquariusError("Simulation returned no result")
 
-        return self._assemble(tx, simulation, expected_operations)
+        return self._assemble(tx, simulation, expected_operations), simulation
 
     def _assemble(self, tx, simulation, expected_operations) -> TransactionEnvelope:
         """Fill only resources and apply configured headroom to a fixed call."""
@@ -437,14 +441,14 @@ class SubmitEngine:
         attempt = 0
         while True:
             try:
-                return self._send_and_poll(signed)
+                return self.submit_signed(signed)
             except TxTimeoutError:
                 if attempt >= len(_RETRY_DELAYS_S):
                     raise
                 time.sleep(_RETRY_DELAYS_S[attempt])
                 attempt += 1
 
-    def _send_and_poll(self, signed: TransactionEnvelope) -> ConfirmedTx:
+    def submit_signed(self, signed: TransactionEnvelope) -> ConfirmedTx:
         response = self.server.send_transaction(signed)
 
         if response.status == SendTransactionStatus.TRY_AGAIN_LATER:

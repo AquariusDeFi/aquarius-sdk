@@ -25,6 +25,20 @@ export {
 export { batchCallScVal, type BatchCall } from "./batch.js";
 export type { Signer } from "./signer.js";
 export { FeeCollector, type ClaimedFees } from "./collector.js";
+export {
+  VotingClient,
+  type VotingContracts,
+  type MarketLane,
+  type MarketAllocation,
+  type ProposalType,
+  type AssetAction,
+  type Ballot,
+  type BallotLimit,
+  type BallotRecord,
+  type ProposalTally,
+  type DaoEpoch,
+  type DaoProposal,
+} from "./voting.js";
 export type { CreateLockParams } from "./locker.js";
 export {
   DELEGATION_FRACTION_DENOMINATOR,

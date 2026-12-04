@@ -467,6 +467,54 @@ valid-after ledger is in the future. The allowance horizon must satisfy the
 network's current allowance limit and cover the order. Annual orders are not
 supported by the agreed one-signature flow.
 
+## Market and DAO voting
+
+Connect the contracts deployed on the client's network. The builders simulate
+and return unsigned envelope XDR for the configured source account.
+
+```ts
+const voting = client.voting({ market, dao, upvote, aquaToken });
+const marketXdr = await voting.buildMarketVote("Own", [{ assets, bps: 7500 }]);
+const allocation = await voting.allocations(owner, "Own");
+```
+
+Each of the `"Own"` and `"Incoming"` lanes accepts up to eight markets and
+10,000 basis points. A new vote replaces the selected lane. Use
+`buildMarketUnvote(lane)` to clear it. A market hash from `allocations` can
+be passed to `marketAssets` to resolve its asset addresses. Market builders
+check the simulation ledger against the lane and shared pair heads. A write in
+that close causes another simulation after the next close. The wallet chooses the signing
+period, including an unbounded one. Submit wallet-signed XDR with
+`client.submitSignedTransaction(xdr)`. If voting state changes while the wallet holds the
+transaction, a failed submission can raise `StaleSimulationError`. Prepare a fresh vote and
+ask the wallet to approve it again.
+
+```ts
+const createXdr = await voting.buildProposal(0, contentHash, [], createDeposit);
+const editXdr = await voting.buildProposalUpdate(id, expectedVersion, revisedHash, createDeposit);
+const bookXdr = await voting.buildBooking(id, expectedVersion, revisedHash, monday, bookingDeposit);
+```
+
+Supply the accepted 32-byte content hash for the version being booked. Proposal
+type 0 is general, 1 adds an asset and 2 removes an asset. An asset proposal has
+one `{ asset, allowed }` action. Each deposit is an explicit `bigint` in token
+base units. The wallet authorizes the AQUA burn below the DAO invocation.
+
+```ts
+const proposal = await voting.proposal(id);
+const hint = await voting.findSourceHint(owner, proposal.votingStarts);
+const limit = await voting.ballotLimit(owner, id, hint);
+const voteXdr = await voting.buildBallot(id, {
+  votesFor: limit.base, votesAgainst: 0n, votesAbstain: 0n,
+}, hint);
+```
+
+Ballot amounts use token base units. A second ballot replaces all three
+amounts. Omitting the source hint uses epoch power alone. `ballot` reads the
+accepted amounts and limit, and `tally` reads the totals and used added supply.
+`buildBallotRemoval(id)` removes the ballot. Read the beneficiary and claim status with `rewardEntitlement(id)`. The beneficiary can
+prepare `buildRewardClaim(id)` after a general proposal passes finalization.
+
 ## ICE Locker
 
 JavaScript only, for browser wallet flows. The Locker is deployed on testnet

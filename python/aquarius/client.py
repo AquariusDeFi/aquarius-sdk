@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import requests
-from stellar_sdk import Address, Network, SorobanServer, scval
+from stellar_sdk import Address, Network, SorobanServer, TransactionEnvelope, scval
 from stellar_sdk.client.requests_client import RequestsClient
 from stellar_sdk.exceptions import AccountNotFoundException
 from stellar_sdk.xdr import SCVal, SorobanAuthorizationEntry
@@ -34,7 +34,8 @@ from .pool import Pool, Position, parse_pools_map, sort_token_ids
 from .networks import NETWORKS, NetworkConfig
 from .signer import signer_public_key
 from .split_swap import SwapSplitPlan
-from .submit import SubmitEngine
+from .submit import ConfirmedTx, SubmitEngine
+from .voting import VotingClient
 
 _FRIENDBOT_URL = "https://friendbot.stellar.org"
 _U32_MAX = 2**32 - 1
@@ -123,7 +124,7 @@ class AquariusClient:
         instruction_headroom: float | None = None,
         limit_orders: LimitOrderConfig | None = None,
     ):
-        """timeout: transaction time bound in seconds, or "infinite".
+        """timeout: transaction time bound in seconds, or 0 / "infinite" for no upper bound.
 
         Default: 300 seconds when the signer is a local keypair (a stale bot
         transaction should expire, not execute later at a worse price);
@@ -158,7 +159,7 @@ class AquariusClient:
         )
         if timeout is None:
             resolved_timeout = 300 if isinstance(getattr(signer, "secret", None), str) else None
-        elif timeout == "infinite":
+        elif timeout in ("infinite", 0):
             resolved_timeout = None
         else:
             resolved_timeout = int(timeout)
@@ -332,6 +333,17 @@ class AquariusClient:
                 if delay:
                     time.sleep(delay)
         raise AquariusError("unreachable: the retry loop always returns or raises")
+
+    def submit_signed_transaction(self, envelope_xdr: str) -> ConfirmedTx:
+        """Submit the wallet-approved envelope and wait for its result."""
+        signed = TransactionEnvelope.from_xdr(envelope_xdr, self.network.passphrase)
+        if not signed.signatures:
+            raise AquariusError("Expected a signed transaction envelope")
+        return self.engine.submit_signed(signed)
+
+    def voting(self, *, market: str, dao: str, upvote: str, aqua_token: str) -> VotingClient:
+        """Use the supplied voting deployment on this network."""
+        return VotingClient(self, market=market, dao=dao, upvote=upvote, aqua_token=aqua_token)
 
     # -- provider-fee collectors ---------------------------------------------------
 
