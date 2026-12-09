@@ -34,7 +34,7 @@ jobs:
           node-version: "22"
       - run: pip install -e ./python
       - run: python e2e/testnet_lifecycle.py
-      - run: npm install
+      - run: npm ci
         working-directory: javascript
       - run: npm run build
         working-directory: javascript
@@ -63,23 +63,20 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-      - run: npm install
+      - run: npm ci
         working-directory: javascript
       - run: npm run build
         working-directory: javascript
       - run: node javascript/e2e/mainnet_readonly.mjs
 
-  # Real funds, pull requests included — deliberately. A testnet pass proves
-  # nothing about the production contracts (the two networks can run
-  # different versions), so every PR must carry a live mainnet write proof;
-  # that is the default gate for write-path changes, not an afterthought.
-  # Safe on PRs because GitHub withholds secrets from fork PRs (the script
-  # then self-skips), and the shared non-cancelling concurrency group keeps
-  # any two lifecycle jobs — within a run or across runs — from trading
-  # against each other on the shared wallet. Post-merge pushes are excluded:
-  # the PR already proved the exact commits, and the nightly covers drift.
+  # Real funds. Runs only from master, nightly and on manual dispatch, so the
+  # wallet secret never reaches code from a pull request branch. To check a
+  # write-path change on mainnet before merging, run e2e/mainnet_lifecycle.py
+  # locally; after the merge, dispatch this workflow on master. The shared
+  # non-cancelling concurrency group keeps any two lifecycle jobs — within a
+  # run or across runs — from trading against each other on the shared wallet.
   mainnet-lifecycle-python:
-    if: github.event_name != 'push'
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -100,7 +97,7 @@ jobs:
   # Runs after the Python lifecycle: both share the wallet, and each starts
   # from the flat state the other leaves behind.
   mainnet-lifecycle-javascript:
-    if: github.event_name != 'push'
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     needs: mainnet-lifecycle-python
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -114,7 +111,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-      - run: npm install
+      - run: npm ci
         working-directory: javascript
       - run: npm run build
         working-directory: javascript
