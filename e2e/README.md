@@ -15,8 +15,8 @@ anywhere); the JavaScript mirrors live in `javascript/e2e/` so they resolve
 | --- | --- | --- | --- |
 | `testnet_lifecycle.py` / `javascript/e2e/…mjs` | testnet | throwaway (friendbot) | every PR and master push |
 | `mainnet_readonly.py` / `javascript/e2e/…mjs` | mainnet | none — reads only | every PR and master push |
-| `mainnet_lifecycle.py` | mainnet | ~1.5 XLM in play, returned minus fees | nightly + manual dispatch only |
-| `probe_fixture.py` | mainnet | up to 3.5 XLM, mostly kept as USDC and LP shares | manual dispatch of `probe-fixture.yml` only |
+| `mainnet_lifecycle.py` | mainnet | ~1.5 XLM in play, returned minus fees | nightly + manual dispatch, from `master` only |
+| `probe_fixture.py` | mainnet | up to 3.5 XLM, mostly kept as USDC and LP shares | manual dispatch of `probe-fixture.yml`, from `master` only |
 
 ## The testnet lifecycle
 

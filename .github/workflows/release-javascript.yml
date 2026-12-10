@@ -1,7 +1,10 @@
 name: Release JavaScript
 
 # Publishes javascript/ to npm via Trusted Publishing (OIDC) — no tokens stored anywhere.
-# Trigger: push a tag like js-v0.0.2. The tag must match javascript/package.json's version.
+# Trigger: push a tag like js-v0.0.2. The tag must match javascript/package.json's version:
+# - X.Y.Z: the tagged commit must be on master; published under the `latest` dist-tag.
+# - X.Y.Z-testnet.N: the tagged commit must be on testnet; published under `testnet`.
+# Any other version is refused.
 #
 # One-time prerequisites (already done for this package):
 # 1. First version published manually (npm requires the package to exist before
@@ -13,35 +16,71 @@ on:
   push:
     tags: ["js-v*"]
 
+permissions:
+  contents: read
+
 jobs:
-  npm:
+  # Checks the tag and builds the package tarball; it cannot publish.
+  build:
     runs-on: ubuntu-latest
-    environment: npm
-    permissions:
-      id-token: write
-      contents: read
+    outputs:
+      dist-tag: ${{ steps.channel.outputs.dist-tag }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Full history and all branches, for the branch check below.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-      - name: Ensure npm supports trusted publishing (>= 11.5.1)
-        run: npm install -g npm@latest && npm --version
-      - name: Check tag matches package version
+      - name: Check tag, version and branch
+        id: channel
         run: |
           TAG="${GITHUB_REF_NAME#js-v}"
           VERSION=$(node -p "require('./javascript/package.json').version")
           test "$TAG" = "$VERSION" || { echo "tag $TAG != package.json $VERSION"; exit 1; }
-      - run: npm install
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            DIST_TAG=latest BRANCH=master
+          elif [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-testnet\.[0-9]+$ ]]; then
+            DIST_TAG=testnet BRANCH=testnet
+          else
+            echo "version $VERSION is neither X.Y.Z nor X.Y.Z-testnet.N"; exit 1
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" "origin/$BRANCH" \
+            || { echo "commit $GITHUB_SHA is not on $BRANCH"; exit 1; }
+          echo "dist-tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
+      # Installs exactly the committed lockfile, without dependency install scripts.
+      - run: npm ci --ignore-scripts
         working-directory: javascript
-      # A prerelease (0.6.0-alpha.1) goes under its own dist-tag (alpha) so it
-      # never becomes latest; stable versions publish as latest.
+      - run: npm run build
+        working-directory: javascript
+      - run: npm pack --ignore-scripts
+        working-directory: javascript
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-package
+          path: javascript/*.tgz
+          if-no-files-found: error
+
+  # Publishes the tarball built above; the only job that can request the OIDC token.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-package
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Ensure npm supports trusted publishing (>= 11.5.1)
+        run: npm install -g npm@12.2.3 && npm --version
       - name: Publish
-        working-directory: javascript
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          case "$VERSION" in
-            *-*) PRERELEASE="${VERSION#*-}"; npm publish --tag "${PRERELEASE%%.*}" ;;
-            *) npm publish ;;
-          esac
+        env:
+          DIST_TAG: ${{ needs.build.outputs.dist-tag }}
+        run: npm publish ./*.tgz --tag "$DIST_TAG" --access public --ignore-scripts
