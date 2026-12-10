@@ -146,4 +146,5 @@ after publication and regenerate their lockfile.
 
 ## Maintenance
 
-[misty-forest](https://github.com/misty-forest) maintains the Aquarius SDK, including security review, vulnerability remediation, and ongoing development.
+- [misty-forest](https://github.com/misty-forest) maintains the Aquarius SDK, including security review, vulnerability remediation, and ongoing development.
+- [lush-onion](https://github.com/lush-onion) maintains the Aquarius SDK, including security review, vulnerability remediation, and ongoing development.
