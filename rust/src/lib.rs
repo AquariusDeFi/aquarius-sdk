@@ -22,7 +22,7 @@ pub use address::{Asset, Contract, XLM};
 pub use client::api::ApiClient;
 pub use client::execution::{Confirmed, Signer, transaction_return_value};
 pub use client::trading::{FillResult, Receipt, SwapRequest};
-pub use client::{AquariusClient, Error, LimitOrderPage, PoolMetadata, Quote, fees, ice};
+pub use client::{AquariusClient, Error, LimitOrderPage, PoolMetadata, Quote, fees, ice, orders};
 pub use fees::{FeeCollector, ProviderFeeConfig, ProviderQuote};
 pub use ice::{DELEGATION_FRACTION_DENOMINATOR, IceContracts, IceProxy};
 pub use network::{Endpoints, Network};
@@ -30,6 +30,7 @@ pub use order::{
     FillReceipt as LimitOrderFillReceipt, LimitOrder, LimitOrderRecord, OrderStatus, PlacementMode,
     parse_record as parse_limit_order_record, validate_authorization_tree, validate_fill_receipt,
 };
+pub use orders::OrderIntent;
 pub use path::{
     Amount, PathError, get_swap_minimum, get_swap_split_result,
     parse_split as normalize_swap_split_plan, sell_amount_to_raw,

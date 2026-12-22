@@ -87,6 +87,8 @@ Configure the settlement address independently of the registry. Select
 `RouteFormat::Legacy` for a settlement taking a vector of hops or
 `RouteFormat::Typed` for one supporting `Chained` and `Split`.
 
+Use `OrderIntent` to set the terms and ledger window, then prepare on-chain placement or detached authorization. Use `prepare_cancel` to build a cancellation.
+
 ### Fill an existing order
 
 ```no_run
