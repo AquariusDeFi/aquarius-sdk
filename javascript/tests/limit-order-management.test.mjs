@@ -334,13 +334,13 @@ test("record cancellation uses the canonical order body", async () => {
   assert.equal(Buffer.from(invocation.args[0].toXDR()).toString("base64"), Buffer.from(record.order.orderScVal.toXDR()).toString("base64"));
 });
 
-async function preparedClient({ resourceFee = 17, resourceHeadroom = 0, instructionHeadroom = 0, detached = false, routeFormat = "legacy" } = {}) {
+async function preparedClient({ feeBump, resourceFee = 17, resourceHeadroom = 0, instructionHeadroom = 0, detached = false, routeFormat = "legacy" } = {}) {
   const { Account, SorobanDataBuilder } = await import("@stellar/stellar-sdk");
   const filler = Keypair.random();
   const client = new AquariusClient({
     network: "testnet", signer: filler,
     limitOrders: { settlement: draft.settlement_address, routeFormat }, baseFee: "100",
-    resourceFeeHeadroom: resourceHeadroom, instructionHeadroom,
+    resourceFeeHeadroom: resourceHeadroom, instructionHeadroom, feeBump,
   });
   const { Asset } = await import("../dist/index.js");
   const payload = detached ? detachedPayload(Asset.native().contractId(Networks.TESTNET)) : openPayload();
@@ -382,6 +382,35 @@ test("fill is prepared when the maximum fee exceeds the executor reward", async 
   const tx = new Transaction(prepared.transactionXdr, Networks.TESTNET);
   assert.equal(prepared.maximumFee, BigInt(tx.fee));
   assert.ok(prepared.maximumFee > record.order.executorRewardXlm);
+});
+
+test("sponsored fills quote the outer fee and confirm the same signed inner transaction", async () => {
+  const { Transaction } = await import("@stellar/stellar-sdk");
+  const sponsor = Keypair.random();
+  const maxFee = 6_000_000_250n;
+  const { client, record, filler } = await preparedClient({
+    feeBump: { maxFee, feeSource: sponsor }, resourceFee: 6_000_000_000n, resourceHeadroom: 0.5,
+  });
+  const prepared = await record.prepareFill(routeXdr());
+  const inner = new Transaction(prepared.transactionXdr, Networks.TESTNET);
+  assert.equal(inner.signatures.length, 0);
+  assert.equal(inner.fee, "0");
+  assert.equal(prepared.maximumFee, maxFee);
+  delete client.engine.signAndSubmit;
+  let outer;
+  client.server.sendTransaction = async tx => {
+    outer = tx;
+    return { status: "PENDING", hash: Buffer.from(tx.hash()).toString("hex") };
+  };
+  client.server.pollTransaction = async () => ({
+    status: "SUCCESS", returnValue: receipt(record.orderId, filler.publicKey(), 975n),
+  });
+  const result = await prepared.execute();
+  assert.equal(result.txHash, Buffer.from(outer.hash()).toString("hex"));
+  assert.equal(result.receipt.makerBuyDeltaBeforeReward, 975n);
+  assert.equal(BigInt(outer.fee), prepared.maximumFee);
+  assert.equal(outer.feeSource, sponsor.publicKey());
+  assert.deepEqual(outer.innerTransaction.hash(), inner.hash());
 });
 
 test("fill rejects injected RPC auth without submitting", async () => {

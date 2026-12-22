@@ -13,7 +13,7 @@ import {
 import {
   PreparedLimitOrder,
   type LimitOrderSummary,
-  type LimitOrderTransactionResult,
+  type PreparedLimitOrderActions,
 } from "./limit-order-prepared.js";
 import {
   parseLimitOrderRecord,
@@ -52,11 +52,12 @@ export interface LimitOrderContext {
   server: Pick<rpc.Server, "getLedgerEntries" | "getLatestLedger">;
   readBatch(calls: BatchCall[]): Promise<xdr.ScVal[]>;
   readContract(contract: string, method: string, args: xdr.ScVal[]): Promise<xdr.ScVal>;
-  prepare(maker: string, operation: xdr.Operation): Promise<Transaction>;
+  prepare(maker: string, operation: xdr.Operation, feeBump?: boolean): Promise<Transaction>;
+  feeBump?: boolean;
   signer?: Signer;
   loadAccount(maker: string): Promise<LimitOrderAccount>;
   recordActions?: LimitOrderRecordActions;
-  createSubmitter(): (transactionXdr: string) => Promise<LimitOrderTransactionResult>;
+  createSubmitter(): PreparedLimitOrderActions["submitTransaction"];
 }
 const batchCall = (contractId: string, fn: string, args: xdr.ScVal[]): BatchCall => ({
   contractId,
@@ -320,7 +321,8 @@ export class LimitOrderManager {
           );
         return this.fromRecord(result);
       },
-      buildTransaction: () => {
+      feeBump: this.context.feeBump,
+      buildTransaction: feeBump => {
         if (raw.placement_mode !== "CONTRACT_ONCHAIN")
           throw new AquariusError(
             "Detached orders use an authorization entry, not a placement transaction.",
@@ -328,7 +330,7 @@ export class LimitOrderManager {
         return this.buildPlacementTransaction(raw, xlm, requireTrustline, {
           request,
           executorRewardXlm: settings.executorRewardXlm,
-        });
+        }, feeBump);
       },
       submitTransaction: this.context.createSubmitter(),
       record: (payload) => this.fromRecord(payload),
@@ -391,6 +393,7 @@ export class LimitOrderManager {
     xlmToken: string,
     addTrustline: boolean,
     approval: { request: LimitOrderDraftRequest; executorRewardXlm: string },
+    feeBump = false,
   ) {
     const request = { ...approval.request };
     const { executorRewardXlm } = approval;
@@ -509,7 +512,7 @@ export class LimitOrderManager {
     addCall(this.contractId, "place_contract_order", [maker, ...placementArgs], placementArgs);
     const operation = batchOperation(batcher, makerAddress, calls, authorizations, true);
     const expectedOperation = operation.toXDR("base64");
-    const prepared = await this.context.prepare(makerAddress, operation);
+    const prepared = await this.context.prepare(makerAddress, operation, feeBump);
     assertLimitOrderAuthorization(prepared, makerAddress, expectedOperation);
     const refreshed = await readTokenAllowances(
       this.context.server,

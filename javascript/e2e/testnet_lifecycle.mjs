@@ -35,7 +35,12 @@ async function retryStale(thunk) {
 }
 
 const keypair = Keypair.random();
-const aqua = new AquariusClient({ network: "testnet", signer: keypair });
+const aqua = new AquariusClient({
+  network: "testnet",
+  signer: keypair,
+  // Storage rent for a new position can exceed an ordinary transaction's fee field.
+  feeBump: { maxFee: 20_000n * 10_000_000n },
+});
 console.log(`throwaway account: ${keypair.publicKey()}`);
 
 await aqua.fundWithFriendbot();

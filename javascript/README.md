@@ -936,7 +936,7 @@ before signing (also to automatic restore transactions, to the unsigned
 `quote.buildTransaction()` and every `build*` method), so wallets see and sign
 the final fee.
 
-The source account must hold the full declared fee — inclusion fee plus
+The fee payer must hold the full declared fee — inclusion fee plus
 resource fee plus headroom: it is debited before execution, and the unused part
 is refunded after apply. When spending the whole XLM balance, leave that margin.
 Re-preparing the XDR from `quote.buildTransaction()` or a `build*` method with
@@ -957,6 +957,60 @@ the simulated instructions.
 ```ts
 const aqua = new AquariusClient({ network: "mainnet", signer, instructionHeadroom: 0.4 });
 ```
+
+### Fee bumps
+
+Enable fee bumps per client on mainnet or testnet. Here the original signer
+pays up to one XLM. For a separate payer, add `feeSource: sponsor` inside
+`feeBump`.
+
+```ts
+const aqua = new AquariusClient({
+  network: "testnet",
+  signer,
+  feeBump: { maxFee: 10_000_000n },
+});
+```
+
+By default the SDK submits ordinary transactions. Enabling this option wraps
+every direct submission, even a small one. The source signs the inner transaction
+first. The fee payer signs the outer envelope, including the inner signatures.
+Both accounts can use local signing keypairs or wallet adapters. The paying
+wallet must support signing Stellar fee bump XDR.
+
+`maxFee` is a positive `bigint` up to 2⁵⁰ stroops **per outer transaction**.
+The bid includes the Soroban resource budget plus `baseFee` for each operation
+and one additional `baseFee` for the wrapper. The SDK trims optional headroom
+to fit and rejects a required bid above the cap before asking for signatures.
+Each automatic restore or new transaction after a confirmed failure has its
+own cap. Receipts and status queries use the outer hash.
+
+For direct Soroban submissions, the inner fee is zero and the resource budget
+stays in the inner Soroban data. This allows resource budgets above the
+ordinary 32-bit fee limit. On `prepareFill()`, `transactionXdr` identifies the
+unsigned inner transaction and `maximumFee` gives the total outer bid.
+Unsigned `buildTransaction()` and other `build*` methods still return ordinary
+transactions and reject fees that cannot fit. Automatic fee bumps are
+incompatible with custom on-chain order placement submitters.
+
+#### One signed transaction
+
+To pay for one transaction without changing the client, review the signed
+Stellar v1 transaction and its network, then build an unsigned outer envelope.
+This example uses a local payer keypair. Both calls run offline.
+
+```ts
+import { buildFeeBump } from "@aquariusdefi/sdk";
+
+const outer = buildFeeBump(signedInner, payer.publicKey(), "100000", 10_000_000n);
+outer.sign(payer);
+```
+
+The inclusion bid is per operation. The cap covers the entire envelope.
+Wrapping preserves the existing signatures and resource budget. To change
+Soroban resources, simulate again and sign a new inner transaction. See
+[Stellar's fee-bump guide](https://developers.stellar.org/docs/build/guides/transactions/fee-bump-transactions)
+for the higher bid required to replace a queued transaction.
 
 ## Amounts
 

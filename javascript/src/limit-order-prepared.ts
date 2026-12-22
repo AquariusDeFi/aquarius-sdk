@@ -1,5 +1,5 @@
 import { Buffer } from "buffer";
-import { Transaction } from "@stellar/stellar-sdk";
+import { FeeBumpTransaction, Transaction } from "@stellar/stellar-sdk";
 import { AquariusError } from "./errors.js";
 import type { LimitOrderRecord } from "./limit-orders.js";
 import type {
@@ -46,8 +46,11 @@ export interface PreparedLimitOrderActions {
   check(): Promise<void>;
   signAuthorization(entry: string): Promise<string>;
   authorize(signature: string): Promise<LimitOrderRecord>;
-  buildTransaction(): Promise<string>;
-  submitTransaction(transactionXdr: string): Promise<LimitOrderTransactionResult>;
+  feeBump?: boolean;
+  buildTransaction(feeBump?: boolean): Promise<string>;
+  submitTransaction(
+    transactionXdr: string, onFeeBump: (outer: FeeBumpTransaction) => void,
+  ): Promise<LimitOrderTransactionResult>;
   record(payload: LimitOrderRecordPayload): LimitOrderRecord;
 }
 
@@ -115,15 +118,24 @@ export class PreparedLimitOrder {
       this.placed = await this.actions.authorize(this.signature);
       return this.placed;
     }
+    if (options && this.actions.feeBump) {
+      throw new AquariusError("External placement submitters cannot use automatic fee bumps.");
+    }
     this.transaction ??= await (options?.prepareTransaction
       ? options.prepareTransaction(() => this.actions.buildTransaction())
-      : this.actions.buildTransaction());
-    const expectedHash = Buffer.from(
+      : this.actions.buildTransaction(this.actions.feeBump));
+    let expectedHash = Buffer.from(
       new Transaction(this.transaction, this.actions.passphrase).hash(),
     ).toString("hex");
-    const result = await (options?.submitTransaction ?? this.actions.submitTransaction)(
-      this.transaction,
-    );
+    // Only the SDK's own submitter can supply a signed outer envelope.
+    // External submitters must confirm the reviewed ordinary transaction.
+    const result = await (options
+      ? options.submitTransaction(this.transaction)
+      : this.actions.submitTransaction(this.transaction, outer => {
+          if (!this.actions.feeBump || Buffer.from(outer.innerTransaction.hash()).toString("hex") !== expectedHash)
+            throw new AquariusError("The fee bump contains a different placement transaction.");
+          expectedHash = Buffer.from(outer.hash()).toString("hex");
+        }));
     if (result.status === "failed") {
       this.transaction = undefined;
       throw new AquariusError("The placement transaction failed. Retry to sign a new transaction.");
