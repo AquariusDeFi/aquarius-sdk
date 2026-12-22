@@ -2,6 +2,8 @@
 
 pub mod api;
 pub mod execution;
+pub mod fees;
+pub mod ice;
 mod pools;
 mod registry;
 

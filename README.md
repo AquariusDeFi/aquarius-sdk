@@ -119,7 +119,7 @@ simulations, reads and writes do not poll.
 
 ## Scope of v1
 
-Swaps (both modes), limit-order placement, cancellation and registry history, provider-fee collectors and separate output recipients, pool discovery, deposit/withdraw/claim, positions overview, trustline and friendbot helpers. Explicitly out: wallet and key management, price oracles, governance/ICE, SDEX rewards, general historical analytics.
+Swaps (both modes), limit-order placement, cancellation and registry history, provider-fee collectors and separate output recipients, pool discovery, deposit/withdraw/claim, positions overview, trustline and friendbot helpers, ICE locks and delegation. The SDKs leave key management, price oracles, governance proposals, SDEX rewards and historical analytics to applications.
 
 ## Releases
 

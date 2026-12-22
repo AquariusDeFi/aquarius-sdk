@@ -85,6 +85,7 @@ pub fn estimate_swap_operation(
 }
 
 /// Build the router's exact-input split operation with a minimum total output.
+/// For a collector, use [crate::ProviderFeeConfig::build_swap_split_operation].
 pub fn build_swap_split_operation(
     router: Contract,
     source: [u8; 32],

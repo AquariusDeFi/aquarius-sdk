@@ -38,7 +38,8 @@ println!("Estimated {} AQUA base units, minimum {}", quote.plan().amount_out, qu
 | `quote_smart(..., n, bps)` | Split first, then a chain only after HTTP 404 or 405 | Minimum total output |
 | `quote_pool(&hop, n, bps)` | Router `estimate_swap` via RPC | Minimum output |
 
-Use `quote_from_path` or `quote_split_from_path` to reuse a response without calling the API again.
+To reuse a response without calling the API again, use `quote_from_path`,
+`quote_split_from_path` or `quote_with_fee_from_path`.
 
 Use `prepare_swap` or `prepare_swap_with_trustline` to prepare an unsigned transaction. Review the simulation result and maximum fee before signing.
 
@@ -52,6 +53,9 @@ decoder for the final amount. A preview comes from simulation.
 | Feature | Rust entry points |
 | --- | --- |
 | Router and API | `client.api()`, `read_contract`, `read_batch`, `prepare_contract_call`, `prepare_operation` |
+| Provider fees and separate recipients | `ProviderFeeConfig`, `quote_with_fee`, `quote_split_with_fee` |
+| Collectors | `prepare_deploy_fee_collector`, `fee_collector`, `prepare_claim`, `prepare_claim_and_swap` |
+| ICE | `client.ice()` for balances, locks, unlocking, withdrawals and delegation |
 | Network and accounts | `latest_ledger`, `wait_for_next_ledger`, `account_info`, `ensure_trustline`, `fund_with_friendbot` (testnet only) |
 
 ## Limit orders
