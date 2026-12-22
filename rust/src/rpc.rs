@@ -162,9 +162,23 @@ pub(crate) struct Rpc<'a> {
 
 impl Rpc<'_> {
     pub(crate) fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.call_with_timeout(method, params, None)
+    }
+
+    pub(crate) fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        let mut response = self.transport.request(self.url, Some(&payload))?;
+        let mut response = match timeout {
+            Some(limit) => self
+                .transport
+                .request_with_timeout(self.url, Some(&payload), limit),
+            None => self.transport.request(self.url, Some(&payload)),
+        }?;
         if response["jsonrpc"] != "2.0" || response["id"].as_u64() != Some(id) {
             return Err(RpcError::Malformed("JSON-RPC response ID or version"));
         }

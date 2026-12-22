@@ -330,6 +330,21 @@ impl<T> fmt::Debug for Prepared<T> {
 }
 
 impl<T> Prepared<T> {
+    pub(crate) fn from_transaction(
+        transaction: Transaction,
+        network: Network,
+        preview: T,
+        simulation_ledger: u32,
+    ) -> Self {
+        Self {
+            transaction,
+            network,
+            preview,
+            simulation_ledger,
+            simulation: None,
+        }
+    }
+
     /// The original simulation for resource checks. Classic operations have none.
     pub fn simulation(&self) -> Option<&Simulation> {
         self.simulation.as_deref()

@@ -1,6 +1,9 @@
 //! Blocking client for the Aquarius HTTP APIs and Stellar RPC.
 
 pub mod api;
+pub mod execution;
+mod pools;
+mod registry;
 
 use crate::{
     Amount, Contract, Endpoints, Network, PathError, Plan, SwapKind, TxOptions,
@@ -9,7 +12,7 @@ use crate::{
     prepare::{
         self, Assembly, ComputeCache, Headroom, PrepareError, Prepared, PreparedSwap, SwapPreview,
     },
-    route::RouteError,
+    route::{RouteError, RouteFormat},
     rpc::{Rpc, RpcError, Submission, TransactionStatus},
     scval,
     swap::{self, ReceiveTrustline},
@@ -18,6 +21,9 @@ use crate::{
 
 use std::{fmt, sync::atomic::AtomicU64};
 use stellar_xdr::{Operation, ScVal, TransactionEnvelope};
+
+pub use pools::PoolMetadata;
+pub use registry::LimitOrderPage;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -113,14 +119,17 @@ pub struct AquariusClient {
     endpoints: Endpoints,
     transport: Box<dyn Transport>,
     next_id: AtomicU64,
+    last_ledger: std::sync::atomic::AtomicU32,
     compute: ComputeCache,
     headroom: Headroom,
+    settlement: Option<(Contract, RouteFormat)>,
 }
 
 impl fmt::Debug for AquariusClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AquariusClient")
             .field("network", &self.network)
+            .field("settlement", &self.settlement)
             .field("headroom", &self.headroom)
             .finish_non_exhaustive()
     }
@@ -167,8 +176,10 @@ impl AquariusClient {
             endpoints,
             transport: Box::new(transport),
             next_id: AtomicU64::new(1),
+            last_ledger: Default::default(),
             compute: ComputeCache::default(),
             headroom: Headroom::default(),
+            settlement: None,
         }
     }
 
