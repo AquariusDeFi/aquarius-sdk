@@ -91,6 +91,7 @@ fn liquidity_reads() {
     assert_eq!(pool.reserves().unwrap().len(), 2);
     pool.total_shares().unwrap();
     pool.share_token().unwrap();
+    client.pool_creation_fee().unwrap();
 }
 
 #[test]

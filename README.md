@@ -1,8 +1,8 @@
 # Aquarius SDK
 
-Official SDKs for building on [Aquarius](https://aqua.network) — swaps, limit orders, liquidity, and rewards on Stellar, in Python and TypeScript.
+Official SDKs for building on [Aquarius](https://aqua.network) in Python, TypeScript and Rust. They support swaps, limit orders, liquidity, rewards, provider fees and ICE on Stellar.
 
-The [Rust alpha](rust/README.md) is available as a local Cargo dependency. The release notes and published versions below cover Python and TypeScript.
+The [Rust alpha](rust/README.md) is available as a local Cargo dependency. Its guide maps the protocol features to Rust methods and explains how to supply a signer. The release notes and published versions below cover Python and TypeScript.
 
 **Release target: 0.8.3.** Swaps (quote → execute in both modes) and the liquidity lifecycle — pool discovery, deposit, withdraw, rewards, positions — are complete in both languages, each verified end to end with real testnet transactions. Concentrated liquidity position management (range deposits, withdrawals, fee claims, position reads) is available as a **beta** surface: the concentrated contracts are under an ongoing external audit, and router deposits into concentrated pools remain refused — ranges are managed through the pool contract directly. Provider-fee collectors — routing swaps through your own fee-taking contract, deploying one, and claiming what it accumulates — are fully supported.
 

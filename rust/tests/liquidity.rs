@@ -1,10 +1,14 @@
 //! Offline router, pool and batch contract simulations.
 use aquarius_sdk::{
     AquariusClient, Contract, Headroom, Network, TxOptions,
-    liquidity::{DepositAmounts, DepositRange, Pool, PoolType, RangeStatus, WithdrawClaims},
+    liquidity::{
+        ClaimKind, CreatePoolParams, CreationPayment, DepositAmounts, DepositRange, Pool, PoolType,
+        RangeStatus, ScheduleIncentiveParams, WithdrawClaims,
+    },
     prepare::Prepared,
-    scval::{self, from_base64, i128_val, to_base64, u128_val as amount},
+    scval::{self, as_i128, as_u128, as_vec, from_base64, i128_val, to_base64, u128_val as amount},
     transport::{Transport, TransportError},
+    tx,
     xdr::{
         HostFunction, InvokeContractArgs, OperationBody, ScMap, ScMapEntry, ScVal,
         SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanTransactionData,
@@ -221,6 +225,7 @@ fn invalid_inputs_fail_before_requests() {
     assert!(p.estimate_withdraw_one_coin(1).is_err());
     assert!(Pool::new(&c, POOL, HASH, PoolType::Stable, 1, vec![B, A]).is_err());
     assert!(Pool::new(&c, POOL, HASH, PoolType::Stable, 1, vec![B, B]).is_err());
+    assert!(c.prepare_claim(&[], &OPT).is_err());
     let p = pool(&c, PoolType::Stable);
     for amounts in [
         DepositAmounts::Sorted(&[1]),
@@ -236,6 +241,14 @@ fn invalid_inputs_fail_before_requests() {
     );
     assert!(p.prepare_withdraw(0, 100, &OPT).is_err());
     assert!(p.tick_spacing().is_err());
+    let params = ScheduleIncentiveParams {
+        token: B,
+        tps: i128::MAX as u128,
+        start_at: 1,
+        duration_seconds: 2,
+        swap_chain_xdr: None,
+    };
+    assert!(p.prepare_schedule_incentive(params, &OPT).is_err());
 }
 
 #[test]
@@ -420,6 +433,231 @@ fn prepared_range_deposit_withdraw_and_claim() {
 }
 
 #[test]
+fn rewards_incentives_and_multiple_claims() {
+    let info = scval::structure(vec![
+        ("to_claim", i128_val(12)),
+        ("last_time", i128_val(987)),
+        ("extra", i128_val(-1)),
+    ]);
+    let incentive = scval::structure(vec![
+        ("tps", i128_val(11)),
+        ("expired_at", i128_val(1000)),
+        ("user_reward", i128_val(25)),
+    ]);
+    let c = client(vec![
+        Read("get_user_reward", amount(12)),
+        Read("get_rewards_info", info),
+        Read("get_rewards_state", ScVal::Bool(false)),
+        Read("estimate_working_balance", amounts(&[55, 123])),
+        Read("estimate_working_balance", amounts(&[10, 100])),
+        Read(
+            "gauges_get_reward_info",
+            map(vec![(A.to_sc_val(), incentive)]),
+        ),
+        Read("batch", scval::vec(vec![ScVal::U64(86400), amount(10)])),
+        Enforce("set_rewards_state", ScVal::Void),
+        Enforce("claim", amount(15)),
+        Enforce("gauges_claim", map(vec![(A.to_sc_val(), amount(26))])),
+        Enforce("batch", scval::vec(vec![])),
+    ]);
+    let p = pool(&c, PoolType::Volatile);
+    let conc = Pool::new(&c, SHARE, [6; 32], PoolType::Concentrated, 30, vec![A, B]).unwrap();
+    assert_eq!(p.pending_rewards(HOLDER).unwrap(), 12);
+    let r = p.rewards_info(HOLDER).unwrap();
+    assert_eq!((r.to_claim, r.last_time, r.raw["extra"]), (12, 987, -1));
+    assert!(!p.rewards_enabled(HOLDER).unwrap());
+    assert_eq!(
+        p.estimate_working_balance(HOLDER, 100)
+            .unwrap()
+            .working_balance,
+        55
+    );
+    assert_eq!(
+        conc.estimate_position_working_balance(HOLDER, [-60, 60], 5)
+            .unwrap()
+            .working_supply,
+        100
+    );
+    let gauge = p.incentives(HOLDER).unwrap()[0];
+    assert_eq!((gauge.token, gauge.user_reward), (A, 25));
+    assert_eq!(c.incentives_config().unwrap().min_duration_seconds, 86400);
+    p.prepare_set_rewards_enabled(true, &OPT).unwrap();
+    let claim = p.prepare_claim_rewards(&OPT).unwrap();
+    assert_eq!(*claim.preview(), 15);
+    assert_call(&root(&claim).sub_invocations[0], POOL, "claim");
+    let incentive = p.prepare_claim_incentives(&OPT).unwrap();
+    assert_eq!(incentive.preview()[&A], 26);
+    let batch = c
+        .prepare_claim(
+            &[
+                (&p, ClaimKind::Rewards),
+                (&p, ClaimKind::Incentives),
+                (&conc, ClaimKind::PositionFees),
+            ],
+            &OPT,
+        )
+        .unwrap();
+    let args = assert_call(root(&batch), NET.batch(), "batch");
+    assert_eq!(as_vec(&args[1]).unwrap().len(), 3);
+    assert_eq!(args[2], ScVal::Bool(false));
+    assert_call(
+        &root(&batch).sub_invocations[2],
+        SHARE,
+        "claim_all_position_fees",
+    );
+}
+
+#[test]
+fn gauge_derivation_and_scheduled_funding_match_shared_testnet_example() {
+    // Same testnet pool and reward gauge as the JavaScript batch tests.
+    let pool_id: Contract = "CA3ONLQ2ICEVLKPN6DVOISTH4P2Q6K5EDH6RFTVVQ3LCJ6CZLT2FD466"
+        .parse()
+        .unwrap();
+    let gauge: Contract = "CAFKAOVPNWXCKWX27D6AMSMICAHFRERI3O56XVKJYZ26P7UJLCGIQZ5R"
+        .parse()
+        .unwrap();
+    let reward = NET.reward_token();
+    let c = client(vec![
+        Read(
+            "get_gauges",
+            map(vec![(reward.to_sc_val(), SHARE.to_sc_val())]),
+        ),
+        Read("get_gauges", map(vec![])),
+        Read(
+            "get_rewards_info",
+            scval::structure(vec![("working_supply", i128_val(7_466_711_709))]),
+        ),
+        Enforce("pool_gauge_schedule_reward", gauge.to_sc_val()),
+        Read("get_incentives_vault_addr", SHARE.to_sc_val()),
+        Enforce("pool_gauge_schedule_reward", POOL.to_sc_val()),
+    ]);
+    let p = Pool::new(
+        &c,
+        pool_id,
+        HASH,
+        PoolType::Volatile,
+        30,
+        vec![NET.native(), reward],
+    )
+    .unwrap();
+    assert_eq!(p.gauge_for(reward).unwrap(), SHARE);
+    let params = ScheduleIncentiveParams {
+        token: reward,
+        tps: 10_000_000,
+        start_at: 1_789_475_057,
+        duration_seconds: 86_400,
+        swap_chain_xdr: None,
+    };
+    let schedule = p.prepare_schedule_incentive(params, &OPT).unwrap();
+    let inner = &root(&schedule).sub_invocations[0];
+    assert_call(inner, pool_id, "gauge_schedule_reward");
+    let schedule_gauge = &inner.sub_invocations[0];
+    let gauge_args = assert_call(schedule_gauge, gauge, "schedule_rewards_config");
+    assert_eq!(as_u128(&gauge_args[5]), Some(7_466_711_709));
+    let args = assert_call(&schedule_gauge.sub_invocations[0], reward, "transfer");
+    assert_eq!(args[1], gauge.to_sc_val());
+    assert_eq!(as_i128(&args[2]), Some(864_000_000_000));
+    let schedule = pool(&c, PoolType::Concentrated)
+        .prepare_schedule_incentive(params, &OPT)
+        .unwrap();
+    let inner = &root(&schedule).sub_invocations[0];
+    assert_call(inner, POOL, "tick_schedule_reward");
+    let args = assert_call(&inner.sub_invocations[0], reward, "transfer");
+    assert_eq!(args[1], SHARE.to_sc_val());
+}
+
+fn fees() -> ScVal {
+    scval::vec(vec![
+        NET.reward_token().to_sc_val(),
+        amount(10),
+        amount(20),
+        amount(30),
+        ScVal::Address(tx::account(&[8; 32])),
+    ])
+}
+
+#[test]
+fn create_pool_estimates_the_batch_then_binds_first_deposit_and_fee() {
+    for (kind, init_method, fee) in [
+        (PoolType::Volatile, "init_standard_pool", 10),
+        (PoolType::Stable, "init_stableswap_pool", 20),
+        (PoolType::Concentrated, "init_concentrated_pool", 30),
+    ] {
+        let init = scval::vec(vec![scval::bytes(&HASH), POOL.to_sc_val()]);
+        let c = client(vec![
+            Read("batch", fees()),
+            Read(init_method, init.clone()),
+            Read(
+                "batch",
+                scval::vec(vec![init.clone(), deposit(&[100, 200], 601)]),
+            ),
+            Enforce("batch", scval::vec(vec![init, deposit(&[100, 200], 600)])),
+        ]);
+        let req = CreatePoolParams {
+            kind,
+            tokens: &[B, A],
+            fee_bps: 30,
+            amounts: DepositAmounts::ByToken(&[(A, 100), (B, 200)]),
+            slippage_bps: 100,
+            range: (kind == PoolType::Concentrated).then_some(DepositRange::Ticks(-60, 60)),
+            expected_payment: Some(CreationPayment {
+                token: NET.reward_token(),
+                destination: tx::account(&[8; 32]),
+                amount: fee,
+            }),
+        };
+        let prepared = c.prepare_create_pool(req, &OPT).unwrap();
+        assert_eq!(prepared.preview().minted, 600);
+        assert_eq!(prepared.preview().pool.address(), POOL);
+        assert_eq!(prepared.preview().pool.tokens(), [A, B]);
+        let auth = &root(&prepared).sub_invocations;
+        assert_call(&auth[0], NET.router(), init_method);
+        let payment = assert_call(&auth[0].sub_invocations[0], NET.reward_token(), "transfer");
+        assert_eq!(payment[2], i128_val(fee as i128));
+        let deposit_method = if kind == PoolType::Concentrated {
+            "deposit_position"
+        } else {
+            "deposit"
+        };
+        let args = assert_call(&auth[1], POOL, deposit_method);
+        assert_eq!(args.last(), Some(&amount(594)));
+        assert_eq!(auth[1].sub_invocations.len(), 2);
+    }
+}
+
+#[test]
+fn creation_stops_on_a_changed_fee_or_disagreement_between_simulations() {
+    let wrong = CreationPayment {
+        token: NET.reward_token(),
+        destination: tx::account(&[8; 32]),
+        amount: 11,
+    };
+    let mut params = CreatePoolParams {
+        kind: PoolType::Volatile,
+        tokens: &[A, B],
+        fee_bps: 30,
+        amounts: DepositAmounts::Sorted(&[100, 100]),
+        slippage_bps: 100,
+        range: None,
+        expected_payment: Some(wrong),
+    };
+    let c = client(vec![Read("batch", fees())]);
+    assert!(c.prepare_create_pool(params.clone(), &OPT).is_err());
+    params.expected_payment = None;
+    let init = scval::vec(vec![scval::bytes(&HASH), POOL.to_sc_val()]);
+    let changed = scval::vec(vec![scval::bytes(&HASH), SHARE.to_sc_val()]);
+    let c = client(vec![
+        Read("batch", fees()),
+        Read("init_standard_pool", init),
+        Read(
+            "batch",
+            scval::vec(vec![changed, deposit(&[100, 100], 100)]),
+        ),
+    ]);
+    assert!(c.prepare_create_pool(params, &OPT).is_err());
+}
+
+#[test]
 fn confirmed_batches_decode_actual_results_and_reject_wrong_counts() {
     let c = client(vec![]);
     let p = pool(&c, PoolType::Stable);
@@ -443,6 +681,10 @@ fn confirmed_batches_decode_actual_results_and_reject_wrong_counts() {
     assert_eq!(
         claims.decode_imbalanced(&scval::vec(vec![amount(33), amount(1), map(vec![])])),
         Some(33)
+    );
+    assert_eq!(
+        Pool::decode_incentive_claim(&map(vec![(A.to_sc_val(), amount(99))])).unwrap()[&A],
+        99
     );
 }
 

@@ -84,9 +84,10 @@ decoder for the final amount. A preview comes from simulation.
 | Router and API | `client.api()`, `read_contract`, `read_batch`, `prepare_contract_call`, `prepare_operation` |
 | Provider fees and separate recipients | `ProviderFeeConfig`, `quote_with_fee`, `quote_split_with_fee`, `execute_provider_quote` |
 | Collectors | `prepare_deploy_fee_collector`, `fee_collector`, `prepare_claim`, `prepare_claim_and_swap` |
-| Pools and positions | `liquidity_pools_for_pair`, `pool_by_address`, `positions` |
+| Pools and positions | `liquidity_pools_for_pair`, `pool_by_address`, `positions`, `pool_creation_fee`, `prepare_create_pool` |
 | Deposits and withdrawals | `Pool::prepare_deposit`, `prepare_withdraw`, `prepare_withdraw_one_coin`, `prepare_withdraw_imbalanced`, `prepare_withdraw_and_claim` |
 | Concentrated liquidity | `position_ranges`, `position_value`, `estimate_position_deposit`, `prepare_withdraw_position`, `prepare_claim_position_fees` |
+| Rewards and incentives | `rewards_info`, `prepare_claim_rewards`, `gauges`, `incentives`, `prepare_claim_incentives`, `prepare_schedule_incentive` |
 | ICE | `client.ice()` for balances, locks, unlocking, withdrawals and delegation |
 | Limit orders | `limit_orders`, `prepare_onchain_placement`, `prepare_cancel`, `prepare_fill`, `fill`, `orders::get_limit_order_fill_operation` |
 | Network and accounts | `latest_ledger`, `wait_for_next_ledger`, `account_info`, `ensure_trustline`, `fund_with_friendbot` (testnet only) |

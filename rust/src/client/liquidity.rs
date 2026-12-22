@@ -23,10 +23,14 @@
 //! [WithdrawResult::decode] for actual amounts.
 
 mod concentrated;
+mod create;
+mod rewards;
 mod ticks;
 mod withdraw;
 
 pub use concentrated::*;
+pub use create::*;
+pub use rewards::*;
 pub use ticks::*;
 pub use withdraw::*;
 
@@ -45,7 +49,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
-use stellar_xdr::{ScVal, SorobanAuthorizedInvocation};
+use stellar_xdr::{ScAddress, ScVal, SorobanAuthorizedInvocation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PoolType {

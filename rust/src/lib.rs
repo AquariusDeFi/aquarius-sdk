@@ -28,8 +28,8 @@ pub use client::{
 pub use fees::{FeeCollector, ProviderFeeConfig, ProviderQuote};
 pub use ice::{DELEGATION_FRACTION_DENOMINATOR, IceContracts, IceProxy};
 pub use liquidity::{
-    DepositAmounts, MAX_TICK, MIN_TICK, Pool, PoolType, Position, price_at_tick, range_status,
-    snap_tick, tick_from_price, tick_spacing_for_fee,
+    CreatePoolParams, DepositAmounts, MAX_TICK, MIN_TICK, Pool, PoolType, Position, price_at_tick,
+    range_status, snap_tick, tick_from_price, tick_spacing_for_fee,
 };
 pub use network::{Endpoints, Network};
 pub use order::{
