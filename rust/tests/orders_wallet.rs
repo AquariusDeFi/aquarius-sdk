@@ -18,9 +18,10 @@ use aquarius_sdk::{
         TransactionMetaV3,
     },
 };
+use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{Value, json};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
 
@@ -30,11 +31,18 @@ const GUARD: Contract = Contract([9; 32]);
 
 #[derive(Default)]
 struct State {
+    requests: AtomicUsize,
     drafts: AtomicUsize,
     published: AtomicUsize,
     reads: AtomicUsize,
     batches: AtomicUsize,
     cancellation: AtomicBool,
+    sent: Mutex<Vec<String>>,
+    lookups: AtomicUsize,
+    lose_confirmation: AtomicBool,
+    lose_submission: AtomicBool,
+    retry_later: AtomicBool,
+    reject: AtomicBool,
     bad_confirmation: AtomicBool,
     changed_fee: AtomicBool,
     changed_grant: AtomicBool,
@@ -71,8 +79,28 @@ fn setup(
     TxOptions,
     PrepareLimitOrderParams,
 ) {
-    let record = fixture(mode);
+    let (client, state, options, intent) = setup_order(mode);
     let params = PrepareLimitOrderParams {
+        sell: intent.sell,
+        buy: intent.buy,
+        sell_amount: intent.sell_amount,
+        min_buy_amount: intent.min_buy_amount,
+        expires_in_seconds: 500,
+    };
+    (client, state, options, params)
+}
+
+fn setup_explicit() -> (AquariusClient, Arc<State>, TxOptions, OrderIntent) {
+    setup_order(Mode::Explicit)
+}
+
+fn setup_order(mode: Mode) -> (AquariusClient, Arc<State>, TxOptions, OrderIntent) {
+    let record = fixture(mode);
+    let source = stellar_strkey::ed25519::PublicKey::from_string(record["maker"].as_str().unwrap())
+        .unwrap()
+        .0;
+    let intent = OrderIntent {
+        maker: source,
         sell: record["sell_token"]
             .as_str()
             .unwrap()
@@ -89,11 +117,10 @@ fn setup(
         },
         sell_amount: 1000,
         min_buy_amount: 900,
-        expires_in_seconds: 500,
+        expected_executor_reward_xlm: 5_000_000,
+        valid_after_ledger: 100,
+        expires_at_ledger: 200,
     };
-    let source = stellar_strkey::ed25519::PublicKey::from_string(record["maker"].as_str().unwrap())
-        .unwrap()
-        .0;
     let options = TxOptions {
         source,
         sequence: 4,
@@ -112,7 +139,7 @@ fn setup(
             instructions: 0.0,
             resource_fee: 0.0,
         });
-    (client, state, options, params)
+    (client, state, options, intent)
 }
 
 impl Registry {
@@ -125,7 +152,10 @@ impl Registry {
         assert!(url.ends_with(maker.as_str().unwrap()));
         let mut signers = vec![json!({"key":maker,"type":"ed25519_public_key","weight":1})];
         if self.mode == Mode::Wallet {
-            signers.push(json!({"key":NET.reward_issuer(),"type":"ed25519_public_key","weight":1}));
+            let key = stellar_strkey::ed25519::PublicKey(wallet_key().verifying_key().to_bytes());
+            signers.push(
+                json!({"key":key.to_string().as_str(),"type":"ed25519_public_key","weight":1}),
+            );
         }
         json!({"account_id":maker,"balances":[],"signers":signers,"thresholds":{"low_threshold":1,"med_threshold":1,"high_threshold":1}})
     }
@@ -232,6 +262,7 @@ impl Registry {
 
 impl Transport for Registry {
     fn request(&self, url: &str, body: Option<&Value>) -> Result<Value, TransportError> {
+        self.state.requests.fetch_add(1, Relaxed);
         if url.contains("/accounts/") {
             return Ok(self.account(url));
         }
@@ -245,6 +276,10 @@ impl Transport for Registry {
         let body = body.unwrap();
         if url.ends_with("/drafts/") {
             self.state.drafts.fetch_add(1, Relaxed);
+            // The boundary test only needs to know that the exact maximum reached the registry.
+            if body["expires_at_ledger"] == 3_110_499 {
+                return Err(TransportError::Connection);
+            }
             for (field, val) in body.as_object().unwrap() {
                 assert_eq!(val, &self.record[field]);
             }
@@ -281,10 +316,10 @@ impl Transport for Registry {
                 json!({"latestLedger":101,"entries":[{"key":key,"xdr":to_base64(&entry),"lastModifiedLedgerSeq":100}]})
             }
             "getLedgerEntries" => self.allowance_storage(&body["params"]),
-            "sendTransaction" if self.mode == Mode::Explicit => {
-                let TransactionEnvelope::Tx(envelope) =
-                    from_base64(body["params"]["transaction"].as_str().unwrap()).unwrap()
-                else {
+            "sendTransaction" => {
+                let signed = body["params"]["transaction"].as_str().unwrap();
+                self.state.sent.lock().unwrap().push(signed.to_owned());
+                let TransactionEnvelope::Tx(envelope) = from_base64(signed).unwrap() else {
                     panic!()
                 };
                 assert_eq!(envelope.signatures.len(), 1);
@@ -299,9 +334,29 @@ impl Transport for Registry {
                     .cancellation
                     .store(call.function_name.0.as_slice() == b"cancel", Relaxed);
                 let hash = transaction_hash(&envelope.tx, &network_id(NET.passphrase()));
-                json!({"status":"PENDING","hash":hex(&hash)})
+                let status = if self.state.lose_submission.swap(false, Relaxed) {
+                    return Err(TransportError::Connection);
+                } else if self.state.retry_later.swap(false, Relaxed) {
+                    "TRY_AGAIN_LATER"
+                } else if self.state.reject.swap(false, Relaxed) {
+                    "ERROR"
+                } else {
+                    "PENDING"
+                };
+                json!({"status":status,"hash":hex(&hash)})
             }
-            "getTransaction" if self.mode == Mode::Explicit => {
+            "getTransaction" => {
+                self.state.lookups.fetch_add(1, Relaxed);
+                let sent = self.state.sent.lock().unwrap();
+                let TransactionEnvelope::Tx(envelope) = from_base64(sent.last().unwrap()).unwrap()
+                else {
+                    panic!()
+                };
+                let expected = transaction_hash(&envelope.tx, &network_id(NET.passphrase()));
+                assert_eq!(body["params"]["hash"], hex(&expected));
+                if self.state.lose_confirmation.swap(false, Relaxed) {
+                    return Err(TransportError::InvalidResponse);
+                }
                 let return_value = if self.state.bad_confirmation.load(Relaxed) {
                     scval::bytes(&[0; 32])
                 } else if self.state.cancellation.load(Relaxed) {
@@ -466,6 +521,121 @@ fn guarded_placement_preserves_allowance_horizons_and_reuses_pending_transaction
     assert_eq!(state.reads.load(Relaxed), 2);
 }
 
+fn wallet_key() -> SigningKey {
+    SigningKey::from_bytes(&[42; 32])
+}
+
+struct SigningWallet {
+    maker: [u8; 32],
+    signatures: AtomicUsize,
+}
+
+impl Signer for SigningWallet {
+    fn account(&self) -> [u8; 32] {
+        self.maker
+    }
+    fn sign_transaction(&self, unsigned: &str, network: Network) -> Result<String, Error> {
+        self.signatures.fetch_add(1, Relaxed);
+        let TransactionEnvelope::Tx(mut envelope) = from_base64(unsigned).unwrap() else {
+            panic!()
+        };
+        let key = wallet_key();
+        let hash = transaction_hash(&envelope.tx, &network_id(network.passphrase()));
+        envelope.signatures = vec![DecoratedSignature {
+            hint: SignatureHint(key.verifying_key().to_bytes()[28..].try_into().unwrap()),
+            signature: Signature(key.sign(&hash).to_bytes().to_vec().try_into().unwrap()),
+        }]
+        .try_into()
+        .unwrap();
+        Ok(to_base64(&TransactionEnvelope::Tx(envelope)))
+    }
+}
+
+#[test]
+fn place_onchain_recovers_by_hash_after_losing_admission_or_confirmation() {
+    for lose_confirmation in [true, false] {
+        let (client, state, options, params) = setup(Mode::Wallet);
+        let mut order = client
+            .limit_orders()
+            .unwrap()
+            .with_guard(GUARD)
+            .prepare(options.source, false, params)
+            .unwrap();
+        let wallet = SigningWallet {
+            maker: options.source,
+            signatures: AtomicUsize::new(0),
+        };
+        let timeout = std::time::Duration::from_secs(3);
+        state.lose_confirmation.store(lose_confirmation, Relaxed);
+        state.lose_submission.store(!lose_confirmation, Relaxed);
+        let Err(Error::UnknownSubmission(hash)) = order.place_onchain(&options, &wallet, timeout)
+        else {
+            panic!("expected an uncertain submission")
+        };
+        assert_eq!(state.lookups.load(Relaxed), usize::from(lose_confirmation));
+        // A change since placement must not prevent checking an earlier receipt.
+        state.changed_fee.store(true, Relaxed);
+        let requests = state.requests.load(Relaxed);
+        let mut new_options = options;
+        new_options.sequence += 1;
+        let PlacementResult::Placed(record) =
+            order.place_onchain(&new_options, &wallet, timeout).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(state.requests.load(Relaxed), requests + 1);
+        assert_eq!(record.placement_transaction_hash(), Some(hash.as_str()));
+        assert_eq!(record.placement_ledger(), Some(105));
+        assert_eq!(
+            state.lookups.load(Relaxed),
+            1 + usize::from(lose_confirmation)
+        );
+        assert_eq!(wallet.signatures.load(Relaxed), 1);
+        assert_eq!(state.sent.lock().unwrap().len(), 1);
+        assert_eq!(state.batches.load(Relaxed), 1);
+    }
+}
+
+#[test]
+fn place_onchain_reuses_bytes_after_backpressure_and_rebuilds_after_rejection() {
+    let (client, state, options, params) = setup(Mode::Wallet);
+    let mut order = client
+        .limit_orders()
+        .unwrap()
+        .with_guard(GUARD)
+        .prepare(options.source, false, params)
+        .unwrap();
+    let wallet = SigningWallet {
+        maker: options.source,
+        signatures: AtomicUsize::new(0),
+    };
+    let timeout = std::time::Duration::from_secs(3);
+    state.retry_later.store(true, Relaxed);
+    assert!(matches!(
+        order.place_onchain(&options, &wallet, timeout),
+        Err(Error::UnknownSubmission(_))
+    ));
+    state.reject.store(true, Relaxed);
+    assert!(matches!(
+        order.place_onchain(&options, &wallet, timeout),
+        Err(Error::SubmissionRejected(_))
+    ));
+    assert_eq!(wallet.signatures.load(Relaxed), 1);
+    assert_eq!(state.lookups.load(Relaxed), 0);
+    let mut fresh = options;
+    fresh.sequence += 1;
+    assert!(matches!(
+        order.place_onchain(&fresh, &wallet, timeout),
+        Ok(PlacementResult::Placed(_))
+    ));
+    assert_eq!(wallet.signatures.load(Relaxed), 2);
+    assert_eq!(state.batches.load(Relaxed), 2);
+    let sent = state.sent.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0], sent[1]);
+    assert_ne!(sent[1], sent[2]);
+}
+
 #[test]
 fn changed_storage_after_simulation_prevents_signing() {
     let (client, state, options, params) = setup(Mode::Wallet);
@@ -485,18 +655,27 @@ fn changed_storage_after_simulation_prevents_signing() {
 }
 
 #[test]
+fn explicit_order_caps_the_window_before_rpc_or_registry_requests() {
+    let (client, state, _, mut intent) = setup_explicit();
+    for expires in [99, 3_110_500, u32::MAX] {
+        intent.expires_at_ledger = expires;
+        assert!(matches!(
+            client.create_onchain_limit_order(&intent),
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert_eq!(state.requests.load(Relaxed), 0);
+    intent.expires_at_ledger = 3_110_499;
+    assert!(matches!(
+        client.create_onchain_limit_order(&intent),
+        Err(Error::Transport(TransportError::Connection))
+    ));
+    assert_eq!(state.drafts.load(Relaxed), 1);
+}
+
+#[test]
 fn explicit_placement_checks_transaction_body_and_signature_weight() {
-    let (client, _, options, params) = setup(Mode::Explicit);
-    let intent = OrderIntent {
-        maker: options.source,
-        sell: params.sell,
-        sell_amount: params.sell_amount,
-        buy: params.buy,
-        min_buy_amount: params.min_buy_amount,
-        expected_executor_reward_xlm: 5_000_000,
-        valid_after_ledger: 100,
-        expires_at_ledger: 200,
-    };
+    let (client, _, options, intent) = setup_explicit();
     let order = client.create_onchain_limit_order(&intent).unwrap();
     let tx = client
         .prepare_onchain_placement(&order, &AllowanceLimits::new(250), &options)
@@ -545,17 +724,7 @@ impl Signer for DummySigner {
 
 #[test]
 fn placement_and_cancellation_check_confirmed_order_in_transaction_metadata() {
-    let (client, state, options, params) = setup(Mode::Explicit);
-    let intent = OrderIntent {
-        maker: options.source,
-        sell: params.sell,
-        sell_amount: params.sell_amount,
-        buy: params.buy,
-        min_buy_amount: params.min_buy_amount,
-        expected_executor_reward_xlm: 5_000_000,
-        valid_after_ledger: 100,
-        expires_at_ledger: 200,
-    };
+    let (client, state, options, intent) = setup_explicit();
     let order = client.create_onchain_limit_order(&intent).unwrap();
     let signer = DummySigner(options.source);
     let timeout = std::time::Duration::from_secs(3);
