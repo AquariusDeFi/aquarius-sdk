@@ -22,7 +22,21 @@ pub enum TransportError {
 /// [TransportError::Http] so the client can recognize unsupported endpoints.
 pub trait Transport: Send + Sync {
     fn request(&self, url: &str, body: Option<&Value>) -> Result<Value, TransportError>;
+
+    /// Ledger polling supplies the remaining time for each request. Override this
+    /// to bound blocking I/O in a custom transport. Late replies are discarded
+    /// even when the transport only implements `request`.
+    fn request_with_timeout(
+        &self,
+        url: &str,
+        body: Option<&Value>,
+        _timeout: Duration,
+    ) -> Result<Value, TransportError> {
+        self.request(url, body)
+    }
 }
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct Http(ureq::Agent);
@@ -30,7 +44,6 @@ pub struct Http(ureq::Agent);
 impl Default for Http {
     fn default() -> Self {
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
             .max_redirects(0)
             .http_status_as_error(false)
             .build();
@@ -40,13 +53,32 @@ impl Default for Http {
 
 impl Transport for Http {
     fn request(&self, url: &str, body: Option<&Value>) -> Result<Value, TransportError> {
+        self.request_with_timeout(url, body, HTTP_TIMEOUT)
+    }
+
+    fn request_with_timeout(
+        &self,
+        url: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Value, TransportError> {
+        let timeout = Some(timeout.min(HTTP_TIMEOUT));
         let mut response = match body {
             Some(data) => self
                 .0
                 .post(url)
+                .config()
+                .timeout_global(timeout)
+                .build()
                 .header("Content-Type", "application/json")
                 .send(data.to_string()),
-            None => self.0.get(url).call(),
+            None => self
+                .0
+                .get(url)
+                .config()
+                .timeout_global(timeout)
+                .build()
+                .call(),
         }
         .map_err(|_| TransportError::Connection)?;
         if !response.status().is_success() {

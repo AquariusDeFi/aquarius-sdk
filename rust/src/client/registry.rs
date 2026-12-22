@@ -93,6 +93,9 @@ impl AquariusClient {
             Value::Number(n) if n.is_u64() => Some(n.to_string()),
             _ => return Err(Error::Invalid("invalid registry cursor")),
         };
+        if next_cursor.is_some() && next_cursor.as_deref() == cursor {
+            return Err(Error::Invalid("repeated registry cursor"));
+        }
         Ok(LimitOrderPage {
             orders,
             next_cursor,

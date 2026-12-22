@@ -121,6 +121,35 @@ fn refuses_duplicate_orders_and_repeated_or_malformed_cursors() {
 }
 
 #[test]
+fn single_page_rejects_a_repeated_cursor_even_when_the_page_is_empty() {
+    for page in [
+        json!({"orders":[], "next_cursor":"7"}),
+        json!({"orders":[], "next_cursor":7}),
+        json!({"orders":[detached()], "next_cursor":7}),
+    ] {
+        let client = pages(vec![("?limit=100&cursor=7", page)]);
+        assert!(matches!(
+            client.list_limit_orders(None, None, Some("7"), 100),
+            Err(Error::Invalid("repeated registry cursor"))
+        ));
+    }
+}
+
+#[test]
+fn single_page_accepts_a_new_numeric_cursor_or_no_cursor() {
+    let client = pages(vec![
+        ("?limit=100&cursor=7", json!({"orders":[], "next_cursor":8})),
+        ("?limit=100", json!({"orders":[], "next_cursor":null})),
+    ]);
+    let page = client
+        .list_limit_orders(None, None, Some("7"), 100)
+        .unwrap();
+    assert_eq!(page.next_cursor.as_deref(), Some("8"));
+    let page = client.list_limit_orders(None, None, None, 100).unwrap();
+    assert!(page.next_cursor.is_none());
+}
+
+#[test]
 fn invalid_plans_and_wrong_settlements_fail_before_rpc() {
     let record = record();
     let client = pages(vec![]);
@@ -411,4 +440,69 @@ fn externally_assembled_fill_matches_the_simulated_operation() {
     assert_eq!(unsigned.fee, OPTIONS.base_fee);
     assert_eq!(unsigned.ext, TransactionExt::V0);
     assert!(matches!(simulated.ext, TransactionExt::V1(_)));
+}
+
+#[test]
+fn fill_preserves_automatic_restore_footprint_and_maker_auth_with_a_legacy_preamble() {
+    use aquarius_sdk::xdr::{
+        Hash, LedgerKey, LedgerKeyContractCode, SorobanResourcesExtV0, SorobanTransactionDataExt,
+    };
+
+    fn automatic_restore() -> SorobanTransactionData {
+        let mut data = SorobanTransactionData::default();
+        data.resources.instructions = 100_000;
+        data.resources.footprint.read_write =
+            vec![LedgerKey::ContractCode(LedgerKeyContractCode {
+                hash: Hash([7; 32]),
+            })]
+            .try_into()
+            .unwrap();
+        data.ext = SorobanTransactionDataExt::V1(SorobanResourcesExtV0 {
+            archived_soroban_entries: vec![0].try_into().unwrap(),
+        });
+        data
+    }
+
+    struct WithRestore(Simulation);
+    impl Transport for WithRestore {
+        fn request(&self, url: &str, body: Option<&Value>) -> Result<Value, TransportError> {
+            let mut reply = self.0.request(url, body)?;
+            if body.unwrap()["method"] == "simulateTransaction" {
+                let result = &mut reply["result"];
+                result["transactionData"] = json!(to_base64(&automatic_restore()));
+                result["restorePreamble"] = json!({
+                    "transactionData": to_base64(&SorobanTransactionData::default()),
+                    "minResourceFee": "17"
+                });
+            }
+            Ok(reply)
+        }
+    }
+
+    let record = record();
+    let plan = plan(&record);
+    let response = WithRestore(Simulation {
+        order: record.clone(),
+        plan: plan.clone(),
+        format: RouteFormat::Typed,
+        compute_reads: Arc::default(),
+        valid_receipt: true,
+    });
+    let client = AquariusClient::with_transport(NET, NET.endpoints(), response)
+        .with_settlement(record.settlement(), RouteFormat::Typed);
+    let prepared = client.prepare_fill(&record, &plan, &OPTIONS).unwrap();
+    let TransactionExt::V1(actual) = &prepared.transaction().ext else {
+        panic!()
+    };
+    let expected = automatic_restore();
+    assert_eq!(actual.ext, expected.ext);
+    assert_eq!(actual.resources.footprint, expected.resources.footprint);
+    assert_eq!(prepared.preview().order_id, *record.id());
+    let OperationBody::InvokeHostFunction(host) = &prepared.transaction().operations[0].body else {
+        panic!()
+    };
+    assert_eq!(
+        host.auth.as_slice(),
+        std::slice::from_ref(record.authorization().unwrap())
+    );
 }

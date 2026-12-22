@@ -146,7 +146,17 @@ impl AquariusClient {
         let mut baseline =
             ledger.or_else(|| Some(self.last_ledger.load(Ordering::Relaxed)).filter(|n| *n != 0));
         loop {
-            match self.rpc().call("getHealth", json!({})) {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let response = self
+                .rpc()
+                .call_with_timeout("getHealth", json!({}), Some(remaining));
+            if Instant::now() >= until {
+                break;
+            }
+            match response {
                 Ok(reply) => {
                     let current = reply["latestLedger"]
                         .as_u64()
@@ -161,9 +171,10 @@ impl AquariusClient {
                 Err(error) => return Err(error.into()),
             }
             if !pause(until, Duration::from_secs(1)) {
-                return Err(Error::Timeout("the next ledger"));
+                break;
             }
         }
+        Err(Error::Timeout("the next ledger"))
     }
 
     /// Fund a testnet G account and wait for both Horizon and RPC to observe it.
