@@ -1,10 +1,14 @@
 //! Exercise the full client with an offline wallet and scripted Stellar replies.
 use aquarius_sdk::{
-    AquariusClient, Asset, Error, Headroom, Network, PreparedSwap, Signer, XLM,
+    Amount, AquariusClient, Asset, Contract, Error, Headroom, Hop, LimitOrderRecord, Network, Plan,
+    PreparedSwap, RouteFormat, Signer, SwapRequest, XLM,
     address::hex,
     batch::BatchCall,
     network::{address_strkey, network_id},
-    scval::{from_base64, to_base64, u128_val},
+    order::RecordContext,
+    parse_limit_order_record,
+    prepare::ContractFailure,
+    scval::{self, from_base64, to_base64, u128_val},
     transaction_return_value,
     transport::{Transport, TransportError},
     tx::{account, transaction_hash},
@@ -86,14 +90,22 @@ impl Signer for Wallet {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flow {
     Success,
+    Restore,
     BadSequence,
     Congestion,
     Dropped,
+    NoDiagnostics,
+    Slippage,
     Batch,
     Friendbot,
+    Adaptive,
+    MissingEvents,
+    Fill,
+    ChangedRecipient,
 }
 #[derive(Default)]
 struct State {
+    quotes: usize,
     simulations: usize,
     sent: Vec<Transaction>,
     loads: i64,
@@ -119,9 +131,9 @@ fn client(flow: Flow) -> (AquariusClient, Arc<Mutex<State>>) {
     });
     (client, state)
 }
-fn chain_response(out: u128) -> Value {
+fn simulation_response(value: ScVal) -> Value {
     json!({"latestLedger":150,"transactionData":to_base64(&SorobanTransactionData::default()),"minResourceFee":"1000","events":[],
-        "results":[{"auth":[],"xdr":to_base64(&u128_val(out))}]})
+        "results":[{"auth":[],"xdr":to_base64(&value)}]})
 }
 
 impl Transport for Mock {
@@ -151,13 +163,31 @@ impl Transport for Mock {
                 data["request"]["token_out_address"]
             );
             assert_eq!(body["amount"], data["request"]["amount"]);
-            return Ok(data["plans"]["single"]["response"].clone());
+            let name = if matches!(self.flow, Flow::Adaptive | Flow::MissingEvents) {
+                let initial = state.quotes == 0;
+                assert_eq!(
+                    body["resource_budget_bps"],
+                    if initial { 7000 } else { 5000 }
+                );
+                if initial { "parallel" } else { "single" }
+            } else {
+                "single"
+            };
+            state.quotes += 1;
+            return Ok(data["plans"][name]["response"].clone());
         }
         assert_eq!(url, endpoints.rpc);
         let params = &body["params"];
         let result = match body["method"].as_str().unwrap() {
             "getHealth" => json!({"latestLedger":153}),
             "getLatestLedger" => json!({"sequence":152}),
+            "getNetwork" => json!({"protocolVersion":"29","passphrase":NET.passphrase()}),
+            "getLedgerEntries" if matches!(self.flow, Flow::Adaptive | Flow::MissingEvents) => {
+                let data: Value =
+                    serde_json::from_str(include_str!("../../testdata/split-resources.json"))
+                        .unwrap();
+                data["configs"]["29"].clone()
+            }
             "getLedgerEntries" => {
                 let ScAddress::Account(account_id) = account(&SOURCE) else {
                     panic!()
@@ -178,17 +208,39 @@ impl Transport for Mock {
                 };
                 if self.flow != Flow::Batch {
                     assert_eq!(params["authMode"], "enforce");
-                    // One trust approval and one bounded transfer.
-                    assert_eq!(host.auth[0].root_invocation.sub_invocations.len(), 2);
+                    if matches!(self.flow, Flow::Fill | Flow::ChangedRecipient) {
+                        let record = fill_order();
+                        assert_eq!(
+                            host.auth.as_slice(),
+                            std::slice::from_ref(record.authorization().unwrap())
+                        );
+                    } else {
+                        // One trust approval and one bounded transfer.
+                        assert_eq!(host.auth[0].root_invocation.sub_invocations.len(), 2);
+                    }
                 }
                 match (self.flow, state.simulations) {
-                    (Flow::Batch, 1) => {
+                    (Flow::Fill | Flow::ChangedRecipient, _) => {
+                        simulation_response(fill_receipt(SOURCE, 905))
+                    }
+                    (Flow::MissingEvents, _) => {
+                        let mut reply = simulation_response(u128_val(100_000_000_000_000));
+                        reply.as_object_mut().unwrap().remove("events");
+                        reply
+                    }
+                    (Flow::Restore, 1) => {
+                        json!({"latestLedger":150,"restorePreamble":{"transactionData":to_base64(&SorobanTransactionData::default()),"minResourceFee":"100"}})
+                    }
+                    (Flow::Slippage, 1) => {
+                        json!({"latestLedger":150,"error":"HostError: Error(Contract, #2006)"})
+                    }
+                    (Flow::Batch | Flow::Adaptive, 1) => {
                         json!({"latestLedger":150,"error":"HostError: Error(Budget, ExceededLimit)"})
                     }
                     (Flow::Batch, n) => {
                         json!({"latestLedger":150,"results":[{"xdr":to_base64(&aquarius_sdk::scval::vec(vec![ScVal::U32(n as u32)]))}]})
                     }
-                    _ => chain_response(100_000_000_000_000),
+                    _ => simulation_response(u128_val(100_000_000_000_000)),
                 }
             }
             "sendTransaction" => {
@@ -215,14 +267,22 @@ impl Transport for Mock {
                     params["hash"],
                     hex(&transaction_hash(sent, &network_id(NET.passphrase())))
                 );
-                let meta = TransactionMeta::V4(TransactionMetaV4 {
-                    soroban_meta: Some(SorobanTransactionMetaV2 {
-                        return_value: Some(u128_val(99_999_999_999_999)),
+                if self.flow == Flow::NoDiagnostics {
+                    json!({"status":"FAILED","ledger":152,"txHash":params["hash"]})
+                } else {
+                    let meta = TransactionMeta::V4(TransactionMetaV4 {
+                        soroban_meta: Some(SorobanTransactionMetaV2 {
+                            return_value: Some(match self.flow {
+                                Flow::Fill => fill_receipt(SOURCE, 903),
+                                Flow::ChangedRecipient => fill_receipt([99; 32], 903),
+                                _ => u128_val(99_999_999_999_999),
+                            }),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                });
-                json!({"status":"SUCCESS","ledger":152,"txHash":params["hash"],"resultMetaXdr":to_base64(&meta)})
+                    });
+                    json!({"status":"SUCCESS","ledger":152,"txHash":params["hash"],"resultMetaXdr":to_base64(&meta)})
+                }
             }
             name => panic!("unexpected call {name}"),
         };
@@ -262,6 +322,126 @@ fn lost_admission_response_retains_the_original_hash_without_resigning() {
     assert!(matches!(error, Error::UnknownSubmission(ref hash) if *hash == hex(&prepared.hash())));
     assert_eq!(wallet.calls.lock().unwrap().len(), 1);
     assert_eq!(state.lock().unwrap().sent, [prepared.transaction().clone()]);
+}
+
+fn fill_order() -> LimitOrderRecord {
+    let data: Value =
+        serde_json::from_str(include_str!("../../testdata/limit_order_auto_trust.json")).unwrap();
+    let settlement = data["settlement_address"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    parse_limit_order_record(&data, &RecordContext::new(NET.passphrase(), settlement)).unwrap()
+}
+
+fn fill_receipt(recipient: [u8; 32], output: u128) -> ScVal {
+    let record = fill_order();
+    scval::structure(vec![
+        ("maker_buy_delta_before_reward", u128_val(output)),
+        ("order_id", scval::bytes(record.id())),
+        ("reward_to", ScVal::Address(account(&recipient))),
+        ("reward_xlm", u128_val(record.order().executor_reward_xlm)),
+        ("router_output", u128_val(output)),
+    ])
+}
+
+#[test]
+fn fill_uses_the_confirmed_payout_and_rejects_a_changed_reward_recipient() {
+    let record = fill_order();
+    let token_in = record.order().sell_contract().unwrap();
+    let token_out = record.order().buy_contract().unwrap();
+    let mut tokens = [token_in, token_out];
+    tokens.sort();
+    let hop = Hop {
+        pool: Contract([6; 32]),
+        pool_tokens: tokens.into(),
+        pool_index: Some([7; 32]),
+        token_in,
+        token_out,
+    };
+    let plan = Plan::direct(hop, record.order().sell_amount, 905);
+    for flow in [Flow::Fill, Flow::ChangedRecipient] {
+        let (client, state) = client(flow);
+        let client = client.with_settlement(record.settlement(), RouteFormat::Typed);
+        let wallet = Wallet::default();
+        let result = client.fill(&record, &plan, &wallet, TIMEOUT);
+        let state = state.lock().unwrap();
+        assert_eq!((state.simulations, state.sent.len()), (1, 1));
+        assert_eq!(wallet.calls.lock().unwrap().len(), 1);
+        let hash = transaction_hash(&state.sent[0], &network_id(NET.passphrase()));
+        if flow == Flow::Fill {
+            let fill = result.unwrap();
+            assert_eq!(fill.hash, hash);
+            assert_eq!(fill.ledger, 152);
+            assert_eq!(fill.receipt.order_id, *record.id());
+            assert_eq!(fill.receipt.reward_to, key());
+            // The final fill paid less than the valid simulation preview.
+            assert_eq!(fill.receipt.router_output, 903);
+        } else {
+            assert!(matches!(result, Err(Error::InvalidConfirmation(id)) if id == hex(&hash)));
+        }
+    }
+}
+
+fn request() -> SwapRequest {
+    let mut request = SwapRequest::new(XLM, token(), Amount::ExactIn(200_000_000_003));
+    request.retries = 2;
+    request
+}
+
+#[test]
+fn confirmed_payout_replaces_simulation_and_next_ledger_uses_confirmation() {
+    let (client, state) = client(Flow::Success);
+    let result = client
+        .swap(&request(), &Wallet::default(), TIMEOUT)
+        .unwrap();
+    assert_eq!(result.amount_out, 99_999_999_999_999);
+    assert_eq!(result.amount_in, 200_000_000_003);
+    assert_eq!(result.ledger, 152);
+    assert_eq!(client.wait_for_next_ledger(None, TIMEOUT).unwrap(), 153);
+    assert_eq!(client.latest_ledger().unwrap(), 152);
+    assert_eq!(state.lock().unwrap().sent.len(), 1);
+}
+
+#[test]
+fn one_restore_reloads_sequence_and_preserves_the_swap() {
+    let (client, state) = client(Flow::Restore);
+    let wallet = Wallet::default();
+    client.swap(&request(), &wallet, TIMEOUT).unwrap();
+    let state = state.lock().unwrap();
+    assert_eq!(
+        (
+            state.quotes,
+            state.simulations,
+            state.loads,
+            state.sent.len()
+        ),
+        (1, 2, 2, 2)
+    );
+    assert!(matches!(
+        state.sent[0].operations[0].body,
+        OperationBody::RestoreFootprint(_)
+    ));
+    assert_eq!(state.sent[0].fee, 100_150);
+    assert_eq!(state.sent[1].seq_num.0, 12);
+}
+
+#[test]
+fn a_requote_only_follows_identified_slippage() {
+    let (a, state) = client(Flow::Slippage);
+    a.swap(&request(), &Wallet::default(), TIMEOUT).unwrap();
+    assert_eq!(state.lock().unwrap().quotes, 2);
+    for flow in [Flow::NoDiagnostics, Flow::Dropped] {
+        let (a, state) = client(flow);
+        let e = a.swap(&request(), &Wallet::default(), TIMEOUT).unwrap_err();
+        assert!(e.transaction_hash().is_some());
+        if flow == Flow::NoDiagnostics {
+            assert_eq!(e.contract_failure(), Some(ContractFailure::Unclassified))
+        }
+        let state = state.lock().unwrap();
+        assert_eq!((state.quotes, state.sent.len()), (1, 1));
+    }
 }
 
 #[test]
@@ -347,6 +527,47 @@ fn budget_exceeded_splits_read_batch_in_order() {
         [ScVal::U32(2), ScVal::U32(3)]
     );
     assert_eq!(state.lock().unwrap().simulations, 3);
+}
+
+#[test]
+fn adaptive_swap_uses_7000_then_5000_without_submitting() {
+    let (a, state) = client(Flow::Adaptive);
+    let mut req = request();
+    req.slippage_bps = 1000;
+    let options = aquarius_sdk::TxOptions {
+        source: SOURCE,
+        sequence: 11,
+        base_fee: 100,
+        max_time: 2_000_000_000,
+    };
+    let result = a.prepare_adaptive_swap(&req, &options).unwrap();
+    assert_eq!(result.budget_bps, 5000);
+    let state = state.lock().unwrap();
+    assert_eq!(
+        (state.quotes, state.simulations, state.sent.len()),
+        (2, 2, 0)
+    );
+}
+
+#[test]
+fn adaptive_swap_requires_event_data_to_measure_the_resource_budget() {
+    let (a, state) = client(Flow::MissingEvents);
+    let options = aquarius_sdk::TxOptions {
+        source: SOURCE,
+        sequence: 11,
+        base_fee: 100,
+        max_time: 2_000_000_000,
+    };
+    let result = a.prepare_adaptive_swap(&request(), &options);
+    assert!(
+        matches!(result, Err(Error::Invalid("missing simulation events"))),
+        "{result:?}"
+    );
+    let state = state.lock().unwrap();
+    assert_eq!(
+        (state.quotes, state.simulations, state.sent.len()),
+        (1, 1, 0)
+    );
 }
 
 #[test]

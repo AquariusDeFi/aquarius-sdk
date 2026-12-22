@@ -10,6 +10,7 @@ pub mod order;
 pub mod path;
 pub mod prepare;
 pub mod quote;
+pub mod resources;
 pub mod route;
 pub mod rpc;
 pub mod scval;
@@ -20,6 +21,7 @@ pub mod tx;
 pub use address::{Asset, Contract, XLM};
 pub use client::api::ApiClient;
 pub use client::execution::{Confirmed, Signer, transaction_return_value};
+pub use client::trading::{FillResult, Receipt, SwapRequest};
 pub use client::{AquariusClient, Error, LimitOrderPage, PoolMetadata, Quote, fees, ice};
 pub use fees::{FeeCollector, ProviderFeeConfig, ProviderQuote};
 pub use ice::{DELEGATION_FRACTION_DENOMINATOR, IceContracts, IceProxy};
@@ -34,6 +36,10 @@ pub use path::{
 };
 pub use prepare::{Headroom, Prepared, PreparedFill, PreparedSwap};
 pub use quote::{Hop, Plan, PlanPart};
+pub use resources::{
+    PreparedSwapWithBudget, SwapResourceLimits, assert_swap_authorization, assert_swap_resources,
+    prepare_swap_with_resource_retry,
+};
 pub use route::{FillRoute, RouteFormat, fill_parameters, route_scval_from_swap_chain};
 pub use stellar_xdr as xdr;
 pub use swap::{ReceiveTrustline, SwapKind, build_swap_split_operation};

@@ -40,8 +40,37 @@ println!("Estimated {} AQUA base units, minimum {}", quote.plan().amount_out, qu
 
 To reuse a response without calling the API again, use `quote_from_path`,
 `quote_split_from_path` or `quote_with_fee_from_path`.
+`execute_quote` executes the reviewed quote. For a fresh quote and execution in
+one call, use `swap`. Exact input without a provider fee uses smart routing.
+Set `SwapRequest::retries` to allow a fresh quote after a slippage failure.
+The default is zero.
 
-Use `prepare_swap` or `prepare_swap_with_trustline` to prepare an unsigned transaction. Review the simulation result and maximum fee before signing.
+```no_run
+use aquarius_sdk::{Amount, AquariusClient, Asset, Error, Receipt, Signer, SwapRequest, XLM};
+use std::time::Duration;
+
+fn swap(client: &AquariusClient, wallet: &dyn Signer) -> Result<Receipt, Error> {
+    let aqua = Asset::classic("AQUA", client.network().reward_issuer());
+    let request = SwapRequest::new(XLM, aqua, Amount::ExactIn(10_000_000));
+    client.swap(&request, wallet, Duration::from_secs(60))
+}
+```
+
+An output specified as `Asset::Classic` lets the source authorize a receive
+trustline in the swap. A bare contract ID requires an existing line for a
+classic asset. Another recipient must arrange its own trustline. For manual
+preparation use `prepare_swap_with_trustline` or `prepare_swap`.
+
+`prepare_adaptive_swap` requires a staged split API supporting
+`resource_budget_bps` and an RPC that reports simulation events. It uses
+7,000 bps first and can request a 5,000 bps route once after a resource
+failure. The user’s minimum stays fixed, including after provider fees.
+
+Only `prepare_adaptive_swap` automatically checks the prepared swap against
+network resource limits before signing. `execute_quote`, `execute_provider_quote`
+and `fill` simulate their operations without that extra check. For a manually
+prepared swap, call `client.load_swap_resource_limits()?.check_prepared(&prepared)?`
+before passing it to `execute`.
 
 ## Protocol features
 
@@ -53,7 +82,7 @@ decoder for the final amount. A preview comes from simulation.
 | Feature | Rust entry points |
 | --- | --- |
 | Router and API | `client.api()`, `read_contract`, `read_batch`, `prepare_contract_call`, `prepare_operation` |
-| Provider fees and separate recipients | `ProviderFeeConfig`, `quote_with_fee`, `quote_split_with_fee` |
+| Provider fees and separate recipients | `ProviderFeeConfig`, `quote_with_fee`, `quote_split_with_fee`, `execute_provider_quote` |
 | Collectors | `prepare_deploy_fee_collector`, `fee_collector`, `prepare_claim`, `prepare_claim_and_swap` |
 | ICE | `client.ice()` for balances, locks, unlocking, withdrawals and delegation |
 | Network and accounts | `latest_ledger`, `wait_for_next_ledger`, `account_info`, `ensure_trustline`, `fund_with_friendbot` (testnet only) |
@@ -101,6 +130,7 @@ reward before signing. The SDK applies no reward-based fee cap.
   Preparation fixes the authorization tree before simulation. Adjust resource
   margins with `with_headroom`. Ordinary preparation reports a required restore.
   `prepare_with_restore` allows a separate signed restore and one new preparation.
+  High-level swap execution can request that additional signature.
 - `Signer` returns the public account and signs transaction XDR externally.
   `execute` checks the account, network and signed body. Congestion retries
   reuse the signed envelope. An explicit bad-sequence rejection can trigger
@@ -110,7 +140,8 @@ reward before signing. The SDK applies no reward-based fee cap.
 
 ## Verification
 
-Run the offline suite from the repository’s Rust directory. It uses shared fixtures from `testdata/`.
+Run the offline suite from the repository's Rust directory. It uses the
+shared API and XDR fixtures in `testdata/` and synthetic wallet and RPC replies.
 
 ```sh
 cargo fmt --all --check
