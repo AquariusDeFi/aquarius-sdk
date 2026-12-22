@@ -2,10 +2,15 @@
 
 pub mod address;
 mod client;
+pub mod encode;
 pub mod network;
 pub mod order;
+pub mod path;
+pub mod quote;
+pub mod route;
 pub mod rpc;
 pub mod scval;
+pub mod swap;
 pub mod transport;
 pub mod tx;
 
@@ -16,5 +21,12 @@ pub use order::{
     FillReceipt as LimitOrderFillReceipt, LimitOrder, LimitOrderRecord, OrderStatus, PlacementMode,
     parse_record as parse_limit_order_record, validate_authorization_tree, validate_fill_receipt,
 };
+pub use path::{
+    Amount, PathError, get_swap_split_result, parse_split as normalize_swap_split_plan,
+    sell_amount_to_raw,
+};
+pub use quote::{Hop, Plan, PlanPart};
+pub use route::{FillRoute, RouteFormat, fill_parameters, route_scval_from_swap_chain};
 pub use stellar_xdr as xdr;
+pub use swap::{ReceiveTrustline, SwapKind, build_swap_split_operation};
 pub use tx::TxOptions;
