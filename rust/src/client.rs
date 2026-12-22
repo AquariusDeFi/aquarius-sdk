@@ -373,6 +373,8 @@ impl AquariusClient {
 
     /// Send an externally signed envelope once. Only signatures may have changed.
     /// Stellar validates the signatures. A pending submission still needs a status check.
+    /// If the transport loses the reply, check the hash in [Error::UnknownSubmission]
+    /// before deciding whether to resend the envelope.
     pub fn submit<T>(&self, prepared: &Prepared<T>, signed_xdr: &str) -> Result<Submission, Error> {
         if self.network != prepared.network() {
             return Err(Error::Invalid("transaction belongs to another network"));
@@ -383,7 +385,13 @@ impl AquariusClient {
         if envelope.signatures.is_empty() || &envelope.tx != prepared.transaction() {
             return Err(Error::Invalid("transaction changed or signatures missing"));
         }
-        Ok(self.rpc().send(signed_xdr, prepared.hash())?)
+        let hash = prepared.hash();
+        self.rpc()
+            .send(signed_xdr, hash)
+            .map_err(|error| match error {
+                RpcError::Transport(_) => Error::UnknownSubmission(crate::address::hex(&hash)),
+                other => Error::Rpc(other),
+            })
     }
 
     pub fn transaction_status(&self, hash: &[u8; 32]) -> Result<TransactionStatus, Error> {
