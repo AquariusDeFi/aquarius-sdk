@@ -1,0 +1,29 @@
+[package]
+name = "aquarius-sdk"
+version = "0.1.0-alpha.1"
+description = "Aquarius swaps, limit orders, liquidity, rewards and ICE on Stellar"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+repository = "https://github.com/AquariusDeFi/aquarius-sdk"
+license = "Apache-2.0"
+include = ["src/**", "examples/quote.rs", "README.md", "Cargo.toml"]
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
+httpdate = "1"
+num-bigint = "0.4"
+num-traits = "0.2"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+stellar-strkey = "=1.0.0"
+stellar-xdr = { version = "=30.0.0", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"

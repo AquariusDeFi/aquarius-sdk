@@ -1,6 +1,8 @@
 # Aquarius SDK
 
-Official SDKs for building on [Aquarius](https://aqua.network) — swaps, liquidity, and rewards on Stellar, in Python and TypeScript.
+Official SDKs for building on [Aquarius](https://aqua.network) in Python, TypeScript and Rust.
+
+The [Rust alpha](rust/README.md) is available as a local Cargo dependency. It covers swaps, limit orders, provider fees, liquidity, rewards and ICE. The release notes below cover Python and TypeScript.
 
 **Status: 0.6.x.** Swaps (quote → execute in both modes) and the liquidity lifecycle — pool discovery, deposit, withdraw, rewards, positions — are complete in both languages, each verified end to end with real testnet transactions. Concentrated liquidity position management (range deposits, withdrawals, fee claims, position reads) is available as a **beta** surface: the concentrated contracts are under an ongoing external audit, and router deposits into concentrated pools remain refused — ranges are managed through the pool contract directly. Provider-fee collectors — routing swaps through your own fee-taking contract, deploying one, and claiming what it accumulates — are fully supported.
 
@@ -16,7 +18,8 @@ Version `0.6.0` adds canonical limit-order registry reads, on-chain placement/ca
 | --- | --- | --- |
 | `python/` | `import aquarius` | [`aquarius-sdk`](https://pypi.org/project/aquarius-sdk/) on PyPI |
 | `javascript/` | `@aquariusdefi/sdk` | [`@aquariusdefi/sdk`](https://www.npmjs.com/package/@aquariusdefi/sdk) on npm |
-| `testdata/` | Golden fixtures shared by both test suites | — |
+| [`rust/`](rust/README.md) | `aquarius_sdk` | Local Cargo dependency (alpha) |
+| `testdata/` | Golden fixtures shared by the SDK test suites | — |
 
 ## Try it
 
@@ -89,12 +92,12 @@ simulations, reads and writes do not poll.
 3. **Escape hatches at every layer.** `Quote.buildTransaction()` returns unsigned XDR; `client.contract.call()` invokes the router raw; `client.api` is the typed REST client. The SDK wraps, it never traps.
 4. **Protocol details are the SDK's problem.** `swaps_chain` encoding, token-vector sorting, pool hashes, transaction meta v3/v4, u128 conversion — none of these exist in the public surface.
 5. **Typed errors that encode what we know.** Guard failures raise `SlippageError` ("re-quote and retry"), kill switches raise `PausedError` ("not your bug"), missing routes raise `NoRouteError`.
-6. **Language parity is a feature.** Same names, same semantics in both packages, enforced by shared golden fixtures in `testdata/`. Feature releases move in lockstep minor versions (`py-v0.4.x` and `js-v0.4.x` have the same surface). The one exception is the JavaScript-only ICE Locker and delegation surface.
+6. **Language parity is a feature.** Shared fixtures in `testdata/` check protocol behavior and wire encodings across languages. Python and TypeScript share minor versions. Rust currently uses an independent alpha version.
 7. **Authorization is fixed before submission.** Every contract write supplies client-built authorization and simulates in enforcement mode. Simulation supplies resources and fees, never the authorization to sign. Raw calls default to root-only source-account authorization; calls needing nested authorization must supply their complete tree (see the language READMEs). Read and quote simulations may still record authorization, which is never reused for submission.
 
 ## Scope of v1
 
-Swaps (both modes), provider-fee collectors and separate output recipients, pool discovery, deposit/withdraw/claim, positions overview, trustline and friendbot helpers. ICE Locker and ICE delegation transactions are JavaScript-only, for browser wallet flows. Market and DAO voting clients are available in both languages. Explicitly out: wallet and key management, price oracles, SDEX rewards, historical data.
+Swaps (both modes), provider-fee collectors and separate output recipients, pool discovery, deposit/withdraw/claim, positions overview, trustline and friendbot helpers. ICE Locker and ICE delegation transactions are available in JavaScript and Rust. Market and DAO voting clients are available in JavaScript and Python. Explicitly out: wallet and key management, price oracles, SDEX rewards, historical data.
 
 ## Releases
 
@@ -111,7 +114,8 @@ A feature branch does not change the package version. It is merged into `testnet
 
 - Python: `cd python && pip install -e .[dev] && pytest`
 - TypeScript (Node.js >=22.12): `cd javascript && npm ci && npm run typecheck && npm test`
-- Fixtures in `testdata/` include recorded API data and synthetic offline Protocol 30 XDR; provenance is documented in each fixture. When a wire contract changes, update both language suites in the same PR.
+- Rust 1.91 or later — `cd rust && cargo test --locked`
+- Fixtures in `testdata/` include recorded API data and synthetic offline Protocol 30 XDR; provenance is documented in each fixture. When a wire contract changes, update all affected language suites in the same PR.
 
 ## Maintenance
 
