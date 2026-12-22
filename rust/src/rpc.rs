@@ -70,6 +70,17 @@ impl std::fmt::Debug for RestorePreamble {
             .finish_non_exhaustive()
     }
 }
+// A successful simulation may include a legacy restore preamble even when the
+// invocation itself already restores archived entries in its write footprint.
+fn has_automatic_restore(data: &str) -> bool {
+    use stellar_xdr::{SorobanTransactionData, SorobanTransactionDataExt};
+
+    let Some(tx) = crate::scval::from_base64::<SorobanTransactionData>(data) else {
+        return false;
+    };
+    matches!(tx.ext, SorobanTransactionDataExt::V1(ext) if !ext.archived_soroban_entries.is_empty())
+}
+
 impl Simulation {
     pub fn parse(value: Value) -> Result<Self, RpcError> {
         #[derive(Deserialize)]
@@ -86,24 +97,33 @@ impl Simulation {
         let reply: Response = serde_json::from_value(value)
             .map_err(|_| RpcError::Malformed("simulateTransaction"))?;
         if let Some(data) = reply.restore_preamble {
-            let resource = &data["minResourceFee"];
-            let min_resource_fee = resource
-                .as_u64()
-                .or_else(|| resource.as_str()?.parse().ok())
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or(RpcError::Malformed("restore fee"))?;
-            let transaction_data = data["transactionData"]
-                .as_str()
-                .ok_or(RpcError::Malformed("restore transaction data"))?
-                .to_owned();
-            return Err(RpcError::RestoreRequired(
-                RestorePreamble {
-                    min_resource_fee,
-                    transaction_data,
-                    latest_ledger: reply.latest_ledger,
-                }
-                .into(),
-            ));
+            let automatic = reply.error.is_none()
+                && reply.min_resource_fee.is_some()
+                && matches!(reply.results.as_deref(), Some([_]))
+                && reply
+                    .transaction_data
+                    .as_deref()
+                    .is_some_and(has_automatic_restore);
+            if !automatic {
+                let resource = &data["minResourceFee"];
+                let min_resource_fee = resource
+                    .as_u64()
+                    .or_else(|| resource.as_str()?.parse().ok())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or(RpcError::Malformed("restore fee"))?;
+                let transaction_data = data["transactionData"]
+                    .as_str()
+                    .ok_or(RpcError::Malformed("restore transaction data"))?
+                    .to_owned();
+                return Err(RpcError::RestoreRequired(
+                    RestorePreamble {
+                        min_resource_fee,
+                        transaction_data,
+                        latest_ledger: reply.latest_ledger,
+                    }
+                    .into(),
+                ));
+            }
         }
         let min_resource_fee = reply
             .min_resource_fee
@@ -142,9 +162,23 @@ pub(crate) struct Rpc<'a> {
 
 impl Rpc<'_> {
     pub(crate) fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.call_with_timeout(method, params, None)
+    }
+
+    pub(crate) fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        let mut response = self.transport.request(self.url, Some(&payload))?;
+        let mut response = match timeout {
+            Some(limit) => self
+                .transport
+                .request_with_timeout(self.url, Some(&payload), limit),
+            None => self.transport.request(self.url, Some(&payload)),
+        }?;
         if response["jsonrpc"] != "2.0" || response["id"].as_u64() != Some(id) {
             return Err(RpcError::Malformed("JSON-RPC response ID or version"));
         }

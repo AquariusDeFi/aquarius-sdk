@@ -66,6 +66,12 @@ preparation use `prepare_swap_with_trustline` or `prepare_swap`.
 7,000 bps first and can request a 5,000 bps route once after a resource
 failure. The user’s minimum stays fixed, including after provider fees.
 
+Only `prepare_adaptive_swap` automatically checks the prepared swap against
+network resource limits before signing. `execute_quote`, `execute_provider_quote`
+and `fill` simulate their operations without that extra check. For a manually
+prepared swap, call `client.load_swap_resource_limits()?.check_prepared(&prepared)?`
+before passing it to `execute`.
+
 ## Protocol features
 
 Rust separates preparation from execution. Use `client.execute(&prepared,

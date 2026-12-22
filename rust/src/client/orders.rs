@@ -36,6 +36,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fmt, time::Duration};
 
+/// Six months at an estimated five seconds per ledger, with an exclusive upper bound.
+pub const LIMIT_ORDER_MAX_TTL_LEDGERS: u32 = 3_110_399;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettlementConfig {
     pub max_order_ttl: u32,
@@ -62,7 +65,10 @@ impl OrderIntent {
         let native = network.native();
         let reward = self.expected_executor_reward_xlm;
         if sell == buy
-            || self.valid_after_ledger > self.expires_at_ledger
+            || self
+                .expires_at_ledger
+                .checked_sub(self.valid_after_ledger)
+                .is_none_or(|ttl| ttl > LIMIT_ORDER_MAX_TTL_LEDGERS)
             || [self.sell_amount, self.min_buy_amount, reward]
                 .iter()
                 .any(|a| !(1..=I128_MAX).contains(a))
