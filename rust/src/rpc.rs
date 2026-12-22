@@ -70,6 +70,17 @@ impl std::fmt::Debug for RestorePreamble {
             .finish_non_exhaustive()
     }
 }
+// A successful simulation may include a legacy restore preamble even when the
+// invocation itself already restores archived entries in its write footprint.
+fn has_automatic_restore(data: &str) -> bool {
+    use stellar_xdr::{SorobanTransactionData, SorobanTransactionDataExt};
+
+    let Some(tx) = crate::scval::from_base64::<SorobanTransactionData>(data) else {
+        return false;
+    };
+    matches!(tx.ext, SorobanTransactionDataExt::V1(ext) if !ext.archived_soroban_entries.is_empty())
+}
+
 impl Simulation {
     pub fn parse(value: Value) -> Result<Self, RpcError> {
         #[derive(Deserialize)]
@@ -86,24 +97,33 @@ impl Simulation {
         let reply: Response = serde_json::from_value(value)
             .map_err(|_| RpcError::Malformed("simulateTransaction"))?;
         if let Some(data) = reply.restore_preamble {
-            let resource = &data["minResourceFee"];
-            let min_resource_fee = resource
-                .as_u64()
-                .or_else(|| resource.as_str()?.parse().ok())
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or(RpcError::Malformed("restore fee"))?;
-            let transaction_data = data["transactionData"]
-                .as_str()
-                .ok_or(RpcError::Malformed("restore transaction data"))?
-                .to_owned();
-            return Err(RpcError::RestoreRequired(
-                RestorePreamble {
-                    min_resource_fee,
-                    transaction_data,
-                    latest_ledger: reply.latest_ledger,
-                }
-                .into(),
-            ));
+            let automatic = reply.error.is_none()
+                && reply.min_resource_fee.is_some()
+                && matches!(reply.results.as_deref(), Some([_]))
+                && reply
+                    .transaction_data
+                    .as_deref()
+                    .is_some_and(has_automatic_restore);
+            if !automatic {
+                let resource = &data["minResourceFee"];
+                let min_resource_fee = resource
+                    .as_u64()
+                    .or_else(|| resource.as_str()?.parse().ok())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or(RpcError::Malformed("restore fee"))?;
+                let transaction_data = data["transactionData"]
+                    .as_str()
+                    .ok_or(RpcError::Malformed("restore transaction data"))?
+                    .to_owned();
+                return Err(RpcError::RestoreRequired(
+                    RestorePreamble {
+                        min_resource_fee,
+                        transaction_data,
+                        latest_ledger: reply.latest_ledger,
+                    }
+                    .into(),
+                ));
+            }
         }
         let min_resource_fee = reply
             .min_resource_fee

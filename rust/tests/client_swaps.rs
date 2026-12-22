@@ -70,6 +70,7 @@ enum Mode {
     ChangeAuth,
     Submit,
     WrongHash,
+    LostResponse,
 }
 
 struct Mock {
@@ -135,9 +136,17 @@ impl Transport for Mock {
                     "results": [{"auth": [to_base64(&auth)], "xdr": to_base64(&self.receipt)}],
                 })
             }
-            "sendTransaction" if matches!(self.mode, Mode::Submit | Mode::WrongHash) => {
+            "sendTransaction"
+                if matches!(
+                    self.mode,
+                    Mode::Submit | Mode::WrongHash | Mode::LostResponse
+                ) =>
+            {
                 let signed = envelope();
                 assert_eq!(signed.signatures.len(), 1);
+                if self.mode == Mode::LostResponse {
+                    return Err(TransportError::Connection);
+                }
                 let digest = transaction_hash(&signed.tx, &network_id(NET.passphrase()));
                 json!({"status": "PENDING", "hash": hash(json!(hex(&digest)))})
             }
@@ -284,5 +293,22 @@ fn rejects_rpc_responses_for_another_transaction() {
     assert!(matches!(
         client.transaction_status(&prepared.hash()),
         Err(Error::Rpc(RpcError::Malformed(_)))
+    ));
+}
+
+#[test]
+fn lost_submission_response_retains_the_prepared_hash() {
+    let client = client(INPUT, u128_val(2000), Mode::LostResponse);
+    let quote = client.quote(SELL, BUY, INPUT, 100).unwrap();
+    let prepared = client.prepare_swap(&quote, &OPTIONS).unwrap();
+    let unsigned = prepared.unsigned_xdr();
+    assert!(matches!(
+        client.submit(&prepared, &unsigned),
+        Err(Error::Invalid(_))
+    ));
+    let signed = TransactionEnvelope::Tx(with_signature(&unsigned));
+    assert!(matches!(
+        client.submit(&prepared, &to_base64(&signed)),
+        Err(Error::UnknownSubmission(hash)) if hash == hex(&prepared.hash())
     ));
 }
