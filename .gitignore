@@ -13,3 +13,5 @@ node_modules/
 javascript/package-lock.json
 /package-lock.json
 /yarn.lock
+
+/rust/target/
