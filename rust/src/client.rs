@@ -6,14 +6,13 @@ pub mod fees;
 pub mod ice;
 mod pools;
 mod registry;
+pub mod trading;
 
 use crate::{
     Amount, Contract, Endpoints, Network, PathError, Plan, SwapKind, TxOptions,
     order::{I128_MAX, RecordError},
     path,
-    prepare::{
-        self, Assembly, ComputeCache, Headroom, PrepareError, Prepared, PreparedSwap, SwapPreview,
-    },
+    prepare::{self, Assembly, ComputeCache, Headroom, PrepareError, Prepared, PreparedSwap},
     route::{RouteError, RouteFormat},
     rpc::{Rpc, RpcError, Submission, TransactionStatus},
     scval,
@@ -29,6 +28,14 @@ pub use registry::LimitOrderPage;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("swap exceeds {resource} limit ({used} > {limit})")]
+    ResourceLimit {
+        resource: &'static str,
+        used: u64,
+        limit: u64,
+    },
+    #[error("fallback quote below original minimum")]
+    BelowMinimum,
     #[error(transparent)]
     Address(#[from] crate::address::AddressError),
     #[error("wallet declined the transaction")]
@@ -93,25 +100,6 @@ impl Quote {
     /// Maximum input for strict receive, minimum output otherwise.
     pub fn guard(&self) -> u128 {
         self.guard
-    }
-}
-
-impl Quote {
-    /// Decode the fixed-input or fixed-output amount from simulation or final metadata.
-    pub fn decode_return(&self, value: &ScVal) -> Result<SwapPreview, Error> {
-        let actual = token_amount(value).ok_or(Error::Invalid("invalid swap result"))?;
-        match self.kind {
-            SwapKind::StrictReceive if actual <= self.guard => Ok(SwapPreview {
-                amount_in: actual,
-                amount_out: self.plan.amount_out,
-            }),
-            SwapKind::StrictReceive => Err(Error::Invalid("maximum input exceeded")),
-            _ if actual >= self.guard => Ok(SwapPreview {
-                amount_in: self.plan.amount_in,
-                amount_out: actual,
-            }),
-            _ => Err(Error::Invalid("minimum output not reached")),
-        }
     }
 }
 

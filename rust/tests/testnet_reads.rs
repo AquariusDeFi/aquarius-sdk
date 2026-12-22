@@ -72,6 +72,17 @@ fn simulate_unsigned_swap() {
 }
 
 #[test]
+#[ignore = "requires testnet RPC, Horizon and current protocol configuration"]
+fn network_settings_and_account() {
+    let (client, _, _) = pair();
+    let account = client.network().reward_issuer();
+    assert!(client.latest_ledger().unwrap() > 0);
+    assert_eq!(client.account_info(account).unwrap()["account_id"], account);
+    let limits = client.load_swap_resource_limits().unwrap();
+    assert!(limits.instructions > 0 && limits.transaction_size_bytes > 0);
+}
+
+#[test]
 #[ignore = "requires the testnet ICE proxies"]
 fn ice_reads() {
     use aquarius_sdk::ice::{BalancePart, BalanceProxy, IceProxy};
