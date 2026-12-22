@@ -1,6 +1,9 @@
 # Aquarius SDK for Rust
 
-A blocking Rust client for Aquarius on Stellar. It requests routes from the Aquarius API and prepares unsigned transactions through Stellar RPC.
+A blocking Rust client for Aquarius on Stellar. It gets routes from the Aquarius
+API, estimates a swap in a selected pool through Stellar RPC and accepts
+caller-supplied routes for limit-order fills. Pool pricing and route search run
+outside the crate.
 
 This alpha targets the protocol features in the Python and TypeScript 0.8.3
 SDKs. Use Rust 1.91 or later and a path dependency on a local checkout.
@@ -33,10 +36,73 @@ println!("Estimated {} AQUA base units, minimum {}", quote.plan().amount_out, qu
 | `quote(..., Amount::ExactOut(n), bps)` | `/find-path-strict-receive/` | Maximum input, rounded up |
 | `quote_split(..., n, bps)` | `/find-path-split/` | Minimum total output |
 | `quote_smart(..., n, bps)` | Split first, then a chain only after HTTP 404 or 405 | Minimum total output |
+| `quote_pool(&hop, n, bps)` | Router `estimate_swap` via RPC | Minimum output |
 
 Use `quote_from_path` or `quote_split_from_path` to reuse a response without calling the API again.
 
 Use `prepare_swap` or `prepare_swap_with_trustline` to prepare an unsigned transaction. Review the simulation result and maximum fee before signing.
+
+## Protocol features
+
+Rust separates preparation from execution. Use `client.execute(&prepared,
+wallet, timeout)` for a prepared write. The returned `Confirmed` contains
+the hash, ledger and contract return value. Use the corresponding result
+decoder for the final amount. A preview comes from simulation.
+
+| Feature | Rust entry points |
+| --- | --- |
+| Router and API | `client.api()`, `read_contract`, `read_batch`, `prepare_contract_call`, `prepare_operation` |
+| Network and accounts | `latest_ledger`, `wait_for_next_ledger`, `account_info`, `ensure_trustline`, `fund_with_friendbot` (testnet only) |
+
+## Limit orders
+
+Configure the settlement address independently of the registry. Select
+`RouteFormat::Legacy` for a settlement taking a vector of hops or
+`RouteFormat::Typed` for one supporting `Chained` and `Split`.
+
+### Fill an existing order
+
+```no_run
+use aquarius_sdk::{AquariusClient, Contract, Error, Network, Plan, PreparedFill, RouteFormat, TxOptions};
+
+fn prepare(
+    network: Network, settlement: Contract, order_id: &str,
+    plan: &Plan, options: &TxOptions,
+) -> Result<PreparedFill, Error> {
+    let client = AquariusClient::new(network)
+        .with_settlement(settlement, RouteFormat::Typed);
+    let order = client.get_limit_order(order_id)?;
+    client.prepare_fill(&order, plan, options)
+}
+```
+
+Pass a quote's `plan()`, a caller-built `&Plan` or a base64 `swap_chain_xdr`
+as `&str`. Use `FillRoute::Split(plan)` to retain split encoding for a
+single-part plan. Legacy settlements cannot accept a split. Preparation
+checks the order context and route without a path API call. Plans include
+estimated proceeds, which the client checks against the order. Raw chains
+carry no price. The settlement checks proceeds during simulation and execution.
+The transaction source receives the reward. Compare `maximum_fee()` with the
+reward before signing. The SDK applies no reward-based fee cap.
+
+## Signing and confirmation
+
+- Use `Network::Mainnet` or `Network::Testnet`. For custom endpoints or an
+  existing HTTP client, use `AquariusClient::with_transport`. Keep all services
+  on the same network.
+- `transaction_options(account, expires_at)` loads the next sequence for a G
+  address and takes an absolute Unix expiry in seconds. Coordinate sequences
+  in the application for concurrent submissions.
+- Review `preview()`, `transaction()`, `simulation_ledger()` and `maximum_fee()`.
+  Preparation fixes the authorization tree before simulation. Adjust resource
+  margins with `with_headroom`. Ordinary preparation reports a required restore.
+  `prepare_with_restore` allows a separate signed restore and one new preparation.
+- `Signer` returns the public account and signs transaction XDR externally.
+  `execute` checks the account, network and signed body. Congestion retries
+  reuse the signed envelope. An explicit bad-sequence rejection can trigger
+  a new signature. For manual signing use `unsigned_xdr()`, then `submit` once.
+- Track finality with `confirm` or `transaction_status`. If submission is
+  uncertain, check the hash from `Error::transaction_hash()` before retrying.
 
 ## Verification
 

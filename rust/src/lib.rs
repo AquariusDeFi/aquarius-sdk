@@ -2,6 +2,7 @@
 
 pub mod address;
 mod allowance;
+pub mod batch;
 mod client;
 pub mod encode;
 pub mod network;
@@ -18,7 +19,8 @@ pub mod tx;
 
 pub use address::{Asset, Contract, XLM};
 pub use client::api::ApiClient;
-pub use client::{AquariusClient, Error, Quote};
+pub use client::execution::{Confirmed, Signer, transaction_return_value};
+pub use client::{AquariusClient, Error, LimitOrderPage, PoolMetadata, Quote};
 pub use network::{Endpoints, Network};
 pub use order::{
     FillReceipt as LimitOrderFillReceipt, LimitOrder, LimitOrderRecord, OrderStatus, PlacementMode,

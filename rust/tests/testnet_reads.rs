@@ -31,6 +31,19 @@ fn chain_and_strict_receive() {
 }
 
 #[test]
+#[ignore = "requires testnet RPC and a liquid XLM/AQUA pool"]
+fn router_pool_and_estimate() {
+    let (client, sell, buy) = pair();
+    let pools = client.pools_for_pair(sell, buy).unwrap();
+    let pool = pools.first().expect("expected an XLM/AQUA pool");
+    let quote = client.quote_pool(pool, 10_000_000, 100).unwrap();
+    assert!(quote.plan().amount_out > 0);
+    assert_eq!(quote.kind(), SwapKind::Pool);
+    let labels = client.pools_by_addresses(&[pool.pool]).unwrap();
+    assert!(labels.iter().all(|label| label.address == pool.pool));
+}
+
+#[test]
 #[ignore = "requires testnet API and RPC for unsigned simulation"]
 fn simulate_unsigned_swap() {
     use aquarius_sdk::{scval, xdr::TransactionEnvelope};
