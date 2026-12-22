@@ -1,10 +1,10 @@
 //! Wallet order review, detached authorization and guarded placement.
 
 use super::{
-    AquariusClient, Asset, Contract, Error, I128_MAX, LimitOrderDraft, LimitOrderPage,
-    LimitOrderRecord, OrderIntent, PlacementMode, PreparedOrderTransaction, RecordContext,
-    TxOptions, address_strkey, assert_limit_order_signatures, hex, normalize_signed_auth_entry,
-    order, placement, tx,
+    AquariusClient, Asset, Contract, Error, I128_MAX, LIMIT_ORDER_MAX_TTL_LEDGERS, LimitOrderDraft,
+    LimitOrderPage, LimitOrderRecord, OrderIntent, PlacementMode, PreparedOrderTransaction,
+    RecordContext, TxOptions, address_strkey, assert_limit_order_signatures, hex,
+    normalize_signed_auth_entry, order, placement, tx,
 };
 use crate::{Network, Signer, rpc::SendStatus};
 use serde_json::{Value, json};
@@ -13,8 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Six months at an estimated five seconds per ledger, with an exclusive upper bound.
-pub const LIMIT_ORDER_MAX_TTL_LEDGERS: u32 = 3_110_399;
 pub const LIMIT_ORDER_MAX_DURATION_SECONDS: u32 = (LIMIT_ORDER_MAX_TTL_LEDGERS + 1) * 5;
 
 /// Wallet capability used when selecting a placement mode. A transaction-only
@@ -291,6 +289,18 @@ impl<'a> LimitOrderManager<'a> {
     }
 }
 
+struct PlacementTransaction {
+    prepared: PreparedOrderTransaction,
+    options: TxOptions,
+    state: SubmissionState,
+}
+
+enum SubmissionState {
+    Unsigned,
+    RetryLater(String),
+    Submitted(String),
+}
+
 /// Immutable review details and retry state. Reuse this value to avoid
 /// requesting a second signature or creating another order after a timeout.
 pub struct PreparedLimitOrder<'a> {
@@ -298,7 +308,7 @@ pub struct PreparedLimitOrder<'a> {
     draft: LimitOrderDraft,
     summary: LimitOrderSummary,
     authorization: Option<String>,
-    transaction: Option<PreparedOrderTransaction>,
+    transaction: Option<PlacementTransaction>,
     placed: Option<LimitOrderRecord>,
 }
 
@@ -384,7 +394,10 @@ impl PreparedLimitOrder<'_> {
                 Ok(PlacementResult::Placed(Box::new(record)))
             }
             PlacementMode::ContractOnChain => {
-                let options = self.manager.client.options_for_signer(wallet, timeout)?;
+                let options = match &self.transaction {
+                    Some(tx) => tx.options,
+                    None => self.manager.client.options_for_signer(wallet, timeout)?,
+                };
                 self.place_onchain(&options, wallet, timeout)
             }
         }
@@ -465,6 +478,19 @@ impl PreparedLimitOrder<'_> {
         options: &TxOptions,
         submit: impl FnOnce(&PreparedOrderTransaction) -> Result<WalletReceipt, Error>,
     ) -> Result<PlacementResult, Error> {
+        self.place_transaction(options, |tx| {
+            if !matches!(tx.state, SubmissionState::Unsigned) {
+                return Err(Error::UnknownSubmission(hex(&tx.prepared.hash())));
+            }
+            submit(&tx.prepared)
+        })
+    }
+
+    fn place_transaction(
+        &mut self,
+        options: &TxOptions,
+        submit: impl FnOnce(&mut PlacementTransaction) -> Result<WalletReceipt, Error>,
+    ) -> Result<PlacementResult, Error> {
         self.draft.check(
             self.manager.client,
             &options.source,
@@ -473,13 +499,20 @@ impl PreparedLimitOrder<'_> {
         if let Some(record) = &self.placed {
             return Ok(PlacementResult::Placed(Box::new(record.clone())));
         }
-        if self.transaction.is_none() {
-            self.transaction = Some(self.build_transaction(options)?);
-        } else {
-            self.recheck()?
+        match &self.transaction {
+            None => {
+                self.transaction = Some(PlacementTransaction {
+                    prepared: self.build_transaction(options)?,
+                    options: *options,
+                    state: SubmissionState::Unsigned,
+                })
+            }
+            // Confirmation of an earlier submission must still work after expiry.
+            Some(tx) if matches!(tx.state, SubmissionState::Submitted(_)) => {}
+            Some(_) => self.recheck()?,
         }
-        let tx = self.transaction.as_ref().expect("prepared transaction");
-        let expected = tx.hash();
+        let tx = self.transaction.as_mut().expect("prepared transaction");
+        let expected = tx.prepared.hash();
         let receipt = match submit(tx) {
             Ok(receipt) => receipt,
             Err(error @ (Error::Failed { .. } | Error::SubmissionRejected(_))) => {
@@ -507,6 +540,7 @@ impl PreparedLimitOrder<'_> {
                     RecordContext::new(self.draft.network.passphrase(), self.draft.settlement);
                 let record = order::parse_record(&payload, &context)?;
                 self.placed = Some(record.clone());
+                self.transaction = None;
                 Ok(PlacementResult::Placed(Box::new(record)))
             }
             _ => Err(Error::InvalidConfirmation(hex(&expected))),
@@ -514,7 +548,8 @@ impl PreparedLimitOrder<'_> {
     }
 
     /// Use the application's signer and check the maker's medium threshold
-    /// before submitting the signed placement envelope.
+    /// before submitting the signed placement envelope. Retry on the same
+    /// order to check the original hash and reuse the signed bytes.
     pub fn place_onchain(
         &mut self,
         options: &TxOptions,
@@ -527,11 +562,29 @@ impl PreparedLimitOrder<'_> {
             .checked_add(timeout)
             .filter(|_| !timeout.is_zero())
             .ok_or(Error::Invalid("invalid signing timeout"))?;
-        self.place_onchain_with(options, |tx| {
+        self.place_transaction(options, |pending| {
             if signer.account() != maker {
                 return Err(Error::Invalid("wallet account changed"));
             }
-            let signed = signer.sign_transaction(&tx.unsigned_xdr(), tx.network())?;
+            let tx = &pending.prepared;
+            let hash = tx.hash();
+            let confirm = |signed: &str| {
+                if Instant::now() >= deadline {
+                    return Err(Error::UnknownSubmission(hex(&hash)));
+                }
+                let result = client.poll(&hash, deadline, Some(signed))?;
+                Ok(WalletReceipt::Confirmed {
+                    hash: result.hash,
+                    ledger: result.ledger,
+                })
+            };
+            let signed = match &pending.state {
+                SubmissionState::Submitted(signed) => return confirm(signed),
+                SubmissionState::RetryLater(signed) => signed.clone(),
+                SubmissionState::Unsigned => {
+                    signer.sign_transaction(&tx.unsigned_xdr(), tx.network())?
+                }
+            };
             if signer.account() != maker {
                 return Err(Error::Invalid("wallet account changed"));
             }
@@ -540,23 +593,22 @@ impl PreparedLimitOrder<'_> {
             if Instant::now() >= deadline {
                 return Err(Error::Timeout("wallet signing"));
             }
-            let admission = client
-                .submit(tx, &signed)
-                .map_err(|_| Error::UnknownSubmission(hex(&tx.hash())))?;
-            match admission.status {
-                SendStatus::Rejected => return Ok(WalletReceipt::Failed),
-                SendStatus::TryAgainLater => return Err(Error::UnknownSubmission(hex(&tx.hash()))),
-                SendStatus::Pending | SendStatus::Duplicate => {}
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(Error::UnknownSubmission(hex(&tx.hash())));
-            }
-            let result = client.confirm(&tx.hash(), remaining)?;
-            Ok(WalletReceipt::Confirmed {
-                hash: result.hash,
-                ledger: result.ledger,
-            })
+            let receipt = match client.submit(tx, &signed) {
+                Ok(reply) => match reply.status {
+                    SendStatus::Rejected => return Ok(WalletReceipt::Failed),
+                    SendStatus::TryAgainLater => {
+                        pending.state = SubmissionState::RetryLater(signed);
+                        return Err(Error::UnknownSubmission(hex(&hash)));
+                    }
+                    SendStatus::Pending | SendStatus::Duplicate => confirm(&signed),
+                },
+                Err(error @ Error::Invalid(_)) => return Err(error),
+                Err(error) => Err(error),
+            };
+            // A lost response can conceal admission. Resume with a lookup by hash
+            // and keep the original bytes for any later rebroadcast.
+            pending.state = SubmissionState::Submitted(signed);
+            receipt
         })
     }
 }

@@ -104,6 +104,7 @@ fn retry_slippage<T>(retries: u32, mut run: impl FnMut() -> Result<T, Error>) ->
 
 impl AquariusClient {
     /// Preserve a reviewed quote, including the guard, through signing and confirmation.
+    /// This path simulates the swap without running [crate::SwapResourceLimits::check_prepared].
     pub fn execute_quote(
         &self,
         quote: &Quote,
@@ -139,6 +140,8 @@ impl AquariusClient {
         })
     }
 
+    /// Execute a reviewed provider quote. This path simulates the swap without
+    /// running [crate::SwapResourceLimits::check_prepared].
     pub fn execute_provider_quote(
         &self,
         quote: &crate::fees::ProviderQuote,
@@ -237,6 +240,9 @@ impl AquariusClient {
 
     /// Simulate a higher search budget, then try a less expensive route at most once.
     /// The original output guard remains fixed across both simulations.
+    /// This is the only high-level path that automatically loads network resource
+    /// limits and calls [crate::SwapResourceLimits::check_prepared] before signing.
+    /// Pass the resulting prepared swap to [Self::execute] when ready to sign.
     pub fn prepare_adaptive_swap(
         &self,
         request: &SwapRequest,
@@ -309,6 +315,8 @@ impl AquariusClient {
     }
 
     /// Submit the order with the caller's chosen route and validate the final receipt.
+    /// Fills use settlement simulation and skip the swap-specific
+    /// [crate::SwapResourceLimits::check_prepared] check.
     pub fn fill<'a>(
         &self,
         record: &LimitOrderRecord,
