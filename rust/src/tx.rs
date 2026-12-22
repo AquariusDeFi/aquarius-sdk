@@ -4,8 +4,8 @@ use sha2::{Digest, Sha256};
 use stellar_xdr::{
     Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Memo, MuxedAccount, Operation,
     OperationBody, Preconditions, ScVal, SequenceNumber, SorobanAuthorizationEntry, TimeBounds,
-    TimePoint, Transaction, TransactionExt, TransactionSignaturePayload,
-    TransactionSignaturePayloadTaggedTransaction, Uint256,
+    TimePoint, Transaction, TransactionEnvelope, TransactionExt, TransactionSignaturePayload,
+    TransactionSignaturePayloadTaggedTransaction, TransactionV1Envelope, Uint256,
 };
 
 use crate::{Contract, scval};
@@ -56,6 +56,13 @@ impl TxOptions {
             ext: TransactionExt::V0,
         }
     }
+}
+
+pub(crate) fn envelope(transaction: &Transaction) -> TransactionEnvelope {
+    TransactionEnvelope::Tx(TransactionV1Envelope {
+        tx: transaction.clone(),
+        signatures: Default::default(),
+    })
 }
 
 /// The hash a signature commits to: SHA-256 of the signature payload on `network_id`.
