@@ -4,6 +4,7 @@ pub mod api;
 pub mod execution;
 pub mod fees;
 pub mod ice;
+pub mod liquidity;
 pub mod orders;
 mod pools;
 mod registry;

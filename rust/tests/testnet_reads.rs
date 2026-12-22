@@ -83,6 +83,17 @@ fn network_settings_and_account() {
 }
 
 #[test]
+#[ignore = "requires testnet router and indexed XLM/AQUA pools"]
+fn liquidity_reads() {
+    let (client, sell, buy) = pair();
+    let pools = client.liquidity_pools_for_pair(sell, buy).unwrap();
+    let pool = pools.first().expect("expected an XLM/AQUA pool");
+    assert_eq!(pool.reserves().unwrap().len(), 2);
+    pool.total_shares().unwrap();
+    pool.share_token().unwrap();
+}
+
+#[test]
 #[ignore = "requires the testnet ICE proxies"]
 fn ice_reads() {
     use aquarius_sdk::ice::{BalancePart, BalanceProxy, IceProxy};

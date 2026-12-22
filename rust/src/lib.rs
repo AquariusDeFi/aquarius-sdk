@@ -22,9 +22,15 @@ pub use address::{Asset, Contract, XLM};
 pub use client::api::ApiClient;
 pub use client::execution::{Confirmed, Signer, transaction_return_value};
 pub use client::trading::{FillResult, Receipt, SwapRequest};
-pub use client::{AquariusClient, Error, LimitOrderPage, PoolMetadata, Quote, fees, ice, orders};
+pub use client::{
+    AquariusClient, Error, LimitOrderPage, PoolMetadata, Quote, fees, ice, liquidity, orders,
+};
 pub use fees::{FeeCollector, ProviderFeeConfig, ProviderQuote};
 pub use ice::{DELEGATION_FRACTION_DENOMINATOR, IceContracts, IceProxy};
+pub use liquidity::{
+    DepositAmounts, MAX_TICK, MIN_TICK, Pool, PoolType, Position, price_at_tick, range_status,
+    snap_tick, tick_from_price, tick_spacing_for_fee,
+};
 pub use network::{Endpoints, Network};
 pub use order::{
     FillReceipt as LimitOrderFillReceipt, LimitOrder, LimitOrderRecord, OrderStatus, PlacementMode,
