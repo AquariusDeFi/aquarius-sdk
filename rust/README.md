@@ -79,6 +79,7 @@ decoder for the final amount. A preview comes from simulation.
 | Provider fees and separate recipients | `ProviderFeeConfig`, `quote_with_fee`, `quote_split_with_fee`, `execute_provider_quote` |
 | Collectors | `prepare_deploy_fee_collector`, `fee_collector`, `prepare_claim`, `prepare_claim_and_swap` |
 | ICE | `client.ice()` for balances, locks, unlocking, withdrawals and delegation |
+| Limit orders | `limit_orders`, `prepare_onchain_placement`, `prepare_cancel`, `prepare_fill`, `fill`, `orders::get_limit_order_fill_operation` |
 | Network and accounts | `latest_ledger`, `wait_for_next_ledger`, `account_info`, `ensure_trustline`, `fund_with_friendbot` (testnet only) |
 
 ## Limit orders
@@ -87,7 +88,31 @@ Configure the settlement address independently of the registry. Select
 `RouteFormat::Legacy` for a settlement taking a vector of hops or
 `RouteFormat::Typed` for one supporting `Chained` and `Split`.
 
-Use `OrderIntent` to set the terms and ledger window, then prepare on-chain placement or detached authorization. Use `prepare_cancel` to build a cancellation.
+The wallet flow supports detached authorization and on-chain placement.
+Implement `LimitOrderSigner` for the wallet. Its default methods select
+transaction signing only. Configure the trusted allowance guard for guarded
+on-chain placement. Review the resolved terms, reward, ledger window,
+placement mode and trustline requirement before calling `place`.
+
+```no_run
+use aquarius_sdk::{AquariusClient, Contract, Error, LimitOrderSigner,
+    PrepareLimitOrderParams, PreparedLimitOrder};
+
+fn review<'a>(
+    client: &'a AquariusClient, guard: Contract,
+    wallet: &dyn LimitOrderSigner, params: PrepareLimitOrderParams,
+) -> Result<PreparedLimitOrder<'a>, Error> {
+    let orders = client.limit_orders()?.with_guard(guard);
+    let reviewed = orders.prepare_for_wallet(wallet, params)?;
+    println!("{:?}", reviewed.summary());
+    Ok(reviewed)
+}
+```
+
+Use `get`, `open`, `list` and `history` on the manager for registry reads.
+For explicit ledger windows and allowance caps see `OrderIntent`,
+`create_onchain_limit_order` and `orders::AllowanceLimits`. Cancellation
+is available through `cancel_limit_order` and `cancel_onchain_limit_order`.
 
 ### Fill an existing order
 
