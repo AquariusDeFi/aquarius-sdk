@@ -70,3 +70,15 @@ fn simulate_unsigned_swap() {
     };
     assert!(envelope.signatures.is_empty());
 }
+
+#[test]
+#[ignore = "requires the testnet ICE proxies"]
+fn ice_reads() {
+    use aquarius_sdk::ice::{BalancePart, BalanceProxy, IceProxy};
+    let (client, _, _) = pair();
+    let owner = client.network().reward_issuer();
+    let ice = client.ice();
+    ice.balance(owner, BalanceProxy::Ice, BalancePart::Total)
+        .unwrap();
+    ice.delegations(owner, IceProxy::Upvote).unwrap();
+}

@@ -315,6 +315,36 @@ pub fn sell_amount_to_raw(text: &str, decimals: u32) -> Result<u128, PathError> 
     )
 }
 
+/// A decimal percentage from zero through ten, applied to net output after fees.
+pub fn get_swap_minimum(
+    output: u128,
+    slippage: &str,
+    fee: Option<&crate::fees::ProviderFeeConfig>,
+) -> Result<u128, crate::Error> {
+    use num_bigint::BigUint;
+    use num_traits::ToPrimitive;
+    let output = positive(output)?;
+    if slippage.len() > 100 {
+        return Err(PathError::InvalidSlippage.into());
+    }
+    let (whole, fraction) = decimal_parts(slippage)?;
+    let tolerance = BigUint::parse_bytes(format!("{whole}{fraction}").as_bytes(), 10)
+        .ok_or(PathError::InvalidSlippage)?;
+    let scale = BigUint::from(10u32).pow(fraction.len() as u32);
+    if tolerance > &scale * 10u8 {
+        return Err(PathError::InvalidSlippage.into());
+    }
+    let denominator = scale * 100u8;
+    let quoted = if let Some(provider) = fee {
+        provider.net_amount(output)?
+    } else {
+        output
+    };
+    (BigUint::from(quoted) * (&denominator - tolerance) / denominator)
+        .to_u128()
+        .ok_or(PathError::AmountOutOfRange.into())
+}
+
 /// Set historical_batch only for an older batch containing trust then swap.
 pub fn get_swap_split_result(result: &ScVal, historical_batch: bool) -> Result<u128, PathError> {
     let invalid = PathError::Invalid("unexpected swap result");
