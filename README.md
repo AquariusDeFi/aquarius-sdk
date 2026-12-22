@@ -17,7 +17,7 @@ reviewed order. The same manager provides open orders, cursor-paginated history
 and bound order records with cancellation methods. It also enforces the
 six-month lifetime and fixes browser signature verification and RPC confirmation
 timestamp handling. See the [JavaScript guide](javascript/README.md#limit-orders-javascript)
-and [0.7.0 release notes](javascript/CHANGELOG.md#070). The wallet-facing manager is JavaScript-only.
+and [0.7.0 release notes](javascript/CHANGELOG.md#070). Rust offers the same workflow through `limit_orders()` and `LimitOrderSigner`.
 
 Both packages preserve the actual simulation error after a handled trustline
 probe and retain automatic restoration data during limit-order fill preparation.

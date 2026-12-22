@@ -30,7 +30,7 @@ pub use order::{
     FillReceipt as LimitOrderFillReceipt, LimitOrder, LimitOrderRecord, OrderStatus, PlacementMode,
     parse_record as parse_limit_order_record, validate_authorization_tree, validate_fill_receipt,
 };
-pub use orders::OrderIntent;
+pub use orders::{LimitOrderSigner, OrderIntent, PrepareLimitOrderParams, PreparedLimitOrder};
 pub use path::{
     Amount, PathError, get_swap_minimum, get_swap_split_result,
     parse_split as normalize_swap_split_plan, sell_amount_to_raw,

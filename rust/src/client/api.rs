@@ -117,6 +117,7 @@ impl ApiClient<'_> {
     }
 
     /// Publish an already signed authorization for an existing detached order.
+    /// The wallet manager validates the authorization and the returned record.
     pub fn authorize_limit_order(
         &self,
         order_id: &str,

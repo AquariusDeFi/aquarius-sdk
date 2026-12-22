@@ -1,13 +1,14 @@
 //! Limit-order drafts, placement, cancellation and event decoding.
 //!
-//! For explicit ledger windows and allowance caps, use
-//! [AquariusClient::create_onchain_limit_order]
+//! Use [AquariusClient::limit_orders] for the wallet flow. For explicit ledger
+//! windows and allowance caps use [AquariusClient::create_onchain_limit_order]
 //! and [AquariusClient::prepare_onchain_placement]. Drafts must be validated
 //! against an independently supplied intent before signing.
 
 mod auth;
 mod events;
 mod placement;
+mod wallet;
 
 use super::{AquariusClient, Error};
 use crate::{
@@ -35,6 +36,10 @@ pub use placement::{AllowanceLimits, build_onchain_placement_operation};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fmt, time::Duration};
+pub use wallet::{
+    LIMIT_ORDER_MAX_DURATION_SECONDS, LimitOrderManager, LimitOrderSigner, LimitOrderSummary,
+    PlacementResult, PrepareLimitOrderParams, PreparedLimitOrder, WalletReceipt,
+};
 
 /// Six months at an estimated five seconds per ledger, with an exclusive upper bound.
 pub const LIMIT_ORDER_MAX_TTL_LEDGERS: u32 = 3_110_399;

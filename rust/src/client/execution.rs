@@ -351,7 +351,7 @@ impl AquariusClient {
         self.poll(hash, deadline(timeout)?, None)
     }
 
-    fn poll(
+    pub(super) fn poll(
         &self,
         hash: &[u8; 32],
         until: Instant,
