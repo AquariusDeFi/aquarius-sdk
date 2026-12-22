@@ -5,6 +5,7 @@ mod allowance;
 pub mod batch;
 mod client;
 pub mod encode;
+mod fee_bump;
 pub mod network;
 pub mod order;
 pub mod path;
@@ -25,6 +26,7 @@ pub use client::trading::{FillResult, Receipt, SwapRequest};
 pub use client::{
     AquariusClient, Error, LimitOrderPage, PoolMetadata, Quote, fees, ice, liquidity, orders,
 };
+pub use fee_bump::{FeeBump, build_fee_bump, fee_bump_hash};
 pub use fees::{FeeCollector, ProviderFeeConfig, ProviderQuote};
 pub use ice::{DELEGATION_FRACTION_DENOMINATOR, IceContracts, IceProxy};
 pub use liquidity::{

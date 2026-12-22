@@ -66,7 +66,7 @@ use std::{
 };
 use stellar_xdr::{
     ChangeTrustAsset, ChangeTrustOp, MuxedAccount, Operation, OperationBody, RestoreFootprintOp,
-    SorobanTransactionData, TransactionEnvelope, TransactionExt, TransactionMeta, Uint256,
+    SorobanTransactionData, TransactionMeta, Uint256,
 };
 
 /// Decode the final contract return value from Stellar transaction metadata.
@@ -241,11 +241,17 @@ impl AquariusClient {
             source_account: None,
             body,
         });
+        let fee_bump = self
+            .fee_bump
+            .as_ref()
+            .map(|config| config.plan(&transaction, options.base_fee))
+            .transpose()?;
         Ok(Some(Prepared::from_transaction(
             transaction,
             self.network,
             (),
             0,
+            fee_bump,
         )))
     }
 
@@ -306,24 +312,27 @@ impl AquariusClient {
         {
             return Err(Error::Invalid("invalid restore bounds"));
         }
-        let mut data: SorobanTransactionData = scval::from_base64(&preamble.transaction_data)
+        let data: SorobanTransactionData = scval::from_base64(&preamble.transaction_data)
             .ok_or(Error::Invalid("invalid restore data"))?;
-        data.resource_fee = i64::from(preamble.min_resource_fee);
         let mut transaction = options.build(Operation {
             source_account: None,
             body: OperationBody::RestoreFootprint(RestoreFootprintOp::default()),
         });
-        transaction.fee = transaction
-            .fee
-            .checked_add(preamble.min_resource_fee)
-            .ok_or(Error::Invalid("restore fee overflow"))?;
-        transaction.ext = TransactionExt::V1(data);
-        prepare::with_resource_fee_headroom(&mut transaction, self.headroom.resource_fee);
+        let fee_bump = prepare::apply_fees(
+            &mut transaction,
+            data,
+            preamble.min_resource_fee,
+            self.headroom,
+            None,
+            self.fee_bump.as_ref(),
+        )
+        .map_err(Error::Invalid)?;
         Ok(Prepared::from_transaction(
             transaction,
             self.network,
             (),
             preamble.latest_ledger,
+            fee_bump,
         ))
     }
 
@@ -389,6 +398,22 @@ impl AquariusClient {
                         }
                     }
                     Some(status @ ("SUCCESS" | "FAILED")) => {
+                        // The RPC can echo the requested hash. Check the returned
+                        // envelope against the bid we submitted, when available.
+                        if signed.is_some()
+                            && self.fee_bump.is_some()
+                            && let Some(wire) = reply["envelopeXdr"].as_str()
+                        {
+                            let Some(stellar_xdr::TransactionEnvelope::TxFeeBump(outer)) =
+                                scval::from_base64(wire)
+                            else {
+                                return Err(Error::InvalidConfirmation(id));
+                            };
+                            let net = crate::network::network_id(self.network.passphrase());
+                            if crate::fee_bump_hash(&outer.tx, &net) != *hash {
+                                return Err(Error::InvalidConfirmation(id));
+                            }
+                        }
                         let ledger = reply["ledger"]
                             .as_u64()
                             .and_then(|n| u32::try_from(n).ok())
@@ -447,27 +472,12 @@ impl AquariusClient {
                 "signer or network does not match prepared transaction",
             ));
         }
-        let mut tx = prepared.transaction().clone();
+        let mut sequence = prepared.transaction().seq_num.0;
         let mut seq_retries = 0;
         loop {
-            if signer.account() != source {
-                return Err(Error::Invalid("wallet changed account"));
-            }
-            let unsigned = scval::to_base64(&tx::envelope(&tx));
-            let signed = signer.sign_transaction(&unsigned, self.network)?;
-            if signer.account() != source {
-                return Err(Error::Invalid("wallet changed account"));
-            }
-            let Some(TransactionEnvelope::Tx(envelope)) = scval::from_base64(&signed) else {
-                return Err(Error::Invalid("wallet did not return a signed envelope"));
-            };
-            if envelope.tx != tx || envelope.signatures.is_empty() {
-                return Err(Error::Invalid(
-                    "wallet changed transaction or returned no signatures",
-                ));
-            }
-            let hash =
-                tx::transaction_hash(&tx, &crate::network::network_id(self.network.passphrase()));
+            let signed = self.sign_for_submission(prepared, sequence, signer, |_| Ok(()))?;
+            let hash = signed.hash;
+            let signed = signed.xdr;
             let mut retries = 0;
             loop {
                 if Instant::now() >= until {
@@ -491,7 +501,7 @@ impl AquariusClient {
                         if !pause(until, Duration::from_millis(500 << seq_retries)) {
                             return Err(Error::SubmissionRejected(hex(&hash)));
                         }
-                        tx.seq_num.0 = prepare::account_sequence(&self.rpc(), &source)?
+                        sequence = prepare::account_sequence(&self.rpc(), &source)?
                             .checked_add(1)
                             .filter(|n| *n > 0)
                             .ok_or(Error::Invalid("invalid sequence"))?;

@@ -295,7 +295,7 @@ fn external_routes_preserve_authorization_and_apply_capped_headroom() {
             };
             assert_eq!(data.resources.instructions, 120_000);
             assert_eq!(data.resource_fee, 1515);
-            assert_eq!(fill.maximum_fee(), OPTIONS.base_fee + 1515);
+            assert_eq!(fill.maximum_fee(), u64::from(OPTIONS.base_fee) + 1515);
             let OperationBody::InvokeHostFunction(host) = &fill.transaction().operations[0].body
             else {
                 panic!()
@@ -306,6 +306,34 @@ fn external_routes_preserve_authorization_and_apply_capped_headroom() {
             );
         }
         assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn fee_bump_limits_instruction_and_resource_margins_after_inclusion() {
+    let record = record();
+    let format = RouteFormat::Typed;
+    let transport = Simulation {
+        order: record.clone(),
+        plan: plan(&record),
+        format,
+        compute_reads: Arc::default(),
+        valid_receipt: true,
+    };
+    let mut client = AquariusClient::with_transport(NET, NET.endpoints(), transport)
+        .with_settlement(record.settlement(), format);
+    let inclusion = u64::from(OPTIONS.base_fee) * 2;
+    for (available, instructions) in [(1_009, 100_000), (1_010, 120_000)] {
+        client = client.with_fee_bump(aquarius_sdk::FeeBump::new(inclusion + available).unwrap());
+        let fill = client
+            .prepare_fill(&record, &plan(&record), &OPTIONS)
+            .unwrap();
+        let TransactionExt::V1(data) = &fill.transaction().ext else {
+            panic!()
+        };
+        assert_eq!(data.resources.instructions, instructions);
+        assert_eq!(data.resource_fee as u64, available);
+        assert_eq!(fill.maximum_fee(), inclusion + available);
     }
 }
 

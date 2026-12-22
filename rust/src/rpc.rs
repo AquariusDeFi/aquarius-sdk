@@ -58,7 +58,7 @@ pub struct Simulation {
 #[derive(Clone, PartialEq, Eq)]
 pub struct RestorePreamble {
     pub transaction_data: String,
-    pub min_resource_fee: u32,
+    pub min_resource_fee: u64,
     pub latest_ledger: u32,
 }
 
@@ -109,7 +109,6 @@ impl Simulation {
                 let min_resource_fee = resource
                     .as_u64()
                     .or_else(|| resource.as_str()?.parse().ok())
-                    .and_then(|n| u32::try_from(n).ok())
                     .ok_or(RpcError::Malformed("restore fee"))?;
                 let transaction_data = data["transactionData"]
                     .as_str()
@@ -155,9 +154,22 @@ pub fn simulate_params(envelope: &str) -> Value {
 }
 
 pub(crate) struct Rpc<'a> {
+    pub network: crate::Network,
     pub transport: &'a dyn Transport,
     pub url: &'a str,
     pub next_id: &'a AtomicU64,
+}
+
+// A nested failure must identify the exact signed inner transaction before the SDK
+// can ask either wallet to sign again with a fresh sequence.
+fn inner_hash(envelope: &str, network: crate::Network) -> Option<[u8; 32]> {
+    use stellar_xdr::{FeeBumpTransactionInnerTx, TransactionEnvelope};
+    let TransactionEnvelope::TxFeeBump(outer) = crate::scval::from_base64(envelope)? else {
+        return None;
+    };
+    let FeeBumpTransactionInnerTx::Tx(inner) = outer.tx.inner_tx;
+    let id = crate::network::network_id(network.passphrase());
+    Some(crate::tx::transaction_hash(&inner.tx, &id))
 }
 
 impl Rpc<'_> {
@@ -216,10 +228,18 @@ impl Rpc<'_> {
                 .as_str()
                 .and_then(crate::scval::from_base64::<stellar_xdr::TransactionResult>)
                 .is_some_and(|result| {
-                    matches!(
-                        result.result,
-                        stellar_xdr::TransactionResultResult::TxBadSeq
-                    )
+                    use stellar_xdr::{
+                        InnerTransactionResultResult as Inner, TransactionResultResult as Outer,
+                    };
+                    match result.result {
+                        Outer::TxBadSeq => true,
+                        Outer::TxFeeBumpInnerFailed(pair) => {
+                            matches!(pair.result.result, Inner::TxBadSeq)
+                                && inner_hash(envelope, self.network)
+                                    == Some(pair.transaction_hash.0)
+                        }
+                        _ => false,
+                    }
                 });
         Ok(Submission {
             hash: expected,

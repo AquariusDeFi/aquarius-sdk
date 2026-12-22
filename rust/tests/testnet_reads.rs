@@ -63,7 +63,7 @@ fn simulate_unsigned_swap() {
         .prepare_swap_with_trustline(&quote, &options, "AQUA", client.network().reward_issuer())
         .unwrap();
     assert!(prepared.preview().amount_out >= quote.guard());
-    assert!(prepared.maximum_fee() >= options.base_fee);
+    assert!(prepared.maximum_fee() >= u64::from(options.base_fee));
     let Some(TransactionEnvelope::Tx(envelope)) = scval::from_base64(&prepared.unsigned_xdr())
     else {
         panic!("expected an unsigned envelope");
