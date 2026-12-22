@@ -34,9 +34,9 @@ from .limit_orders import (
 )
 from .pool import Pool, Position, parse_pools_map, sort_token_ids
 from .networks import NETWORKS, NetworkConfig
-from .signer import signer_public_key
+from .signer import signer_public_key, signing_account
 from .split_swap import SwapSplitPlan, build_swap_split_operation, get_swap_split_result, normalize_swap_split_plan
-from .submit import SubmitEngine
+from .submit import FeeBump, SubmitEngine
 
 _FRIENDBOT_URL = "https://friendbot.stellar.org"
 _U32_MAX = 2**32 - 1
@@ -123,6 +123,7 @@ class AquariusClient:
         timeout: int | str | None = None,
         resource_fee_headroom: float | None = None,
         instruction_headroom: float | None = None,
+        fee_bump: FeeBump | None = None,
         limit_orders: LimitOrderConfig | None = None,
         ice_contracts: IceContracts | None = None,
     ):
@@ -136,7 +137,7 @@ class AquariusClient:
         added on top of it before signing. Default (None) 0.5, i.e. 50%; 0
         disables. The declared resource fee is a cap and unused fee is
         refunded, so headroom costs nothing unless the transaction needs it at
-        apply time. The source account must still hold the full declared fee
+        apply time. The fee payer must still hold the full declared fee
         (inclusion + resource + headroom): it is debited before execution and
         the unused part is refunded after apply.
 
@@ -145,6 +146,10 @@ class AquariusClient:
         limit. Default (None) 0.25, i.e. 25%; 0 disables. The resource fee is
         raised by the compute fee of the added instructions, which is charged
         whether or not they are used.
+
+        fee_bump: wrap direct submissions and separate restores in a fee
+        bump. Each outer envelope has its own maximum fee in stroops.
+        The signer pays unless a separate fee_source signer is configured.
         """
         preset = NETWORKS.get(network)
         if preset is None:
@@ -160,6 +165,8 @@ class AquariusClient:
             limit_orders_api_url=preset.limit_orders_api_url,
             ice_contracts=ice_contracts or preset.ice_contracts,
         )
+        if fee_bump is not None and signer is not None:
+            signing_account(signer)
         if timeout is None:
             resolved_timeout = 300 if isinstance(getattr(signer, "secret", None), str) else None
         elif timeout == "infinite":
@@ -175,6 +182,7 @@ class AquariusClient:
             timeout=resolved_timeout,
             resource_fee_headroom=resource_fee_headroom,
             instruction_headroom=instruction_headroom,
+            fee_bump=fee_bump,
         )
         self.signer = signer
         self.ice = IceClient(self, self.network.ice_contracts)
@@ -427,7 +435,7 @@ class AquariusClient:
         """Read the configured settlement fee without signing or restoring."""
         config = self._require_limit_order_config()
         value = self._read_contract(
-            config.settlement, "get_executor_reward", [], allow_restore=False,
+            config.settlement, "get_executor_reward", [],
         )
         try:
             reward = scval.from_uint128(value)
@@ -717,14 +725,13 @@ class AquariusClient:
         return self._read_contract(self.network.router, fn, args)
 
     def _read_contract(
-        self, contract_id: str, fn: str, args: list[SCVal], *, allow_restore: bool = True,
+        self, contract_id: str, fn: str, args: list[SCVal],
     ) -> SCVal:
         return self.engine.read(
             self._read_source(),
             lambda b: b.append_invoke_contract_function_op(
                 contract_id=contract_id, function_name=fn, parameters=args
             ),
-            self.signer if allow_restore else None,
         )
 
     def _submit_router(
@@ -833,7 +840,7 @@ class AquariusClient:
 
     def _build_unsigned(self, quote: Quote) -> str:
         source = signer_public_key(self._require_signer())
-        tx = self.engine.prepare(source, self._swap_append(quote), self.signer)
+        tx = self.engine.prepare(source, self._swap_append(quote))
         return tx.to_xdr()
 
     def _execute(self, quote: Quote) -> Receipt:
@@ -937,14 +944,17 @@ class AquariusClient:
                 **context, "stage": "authorization", "reason": "authorization_changed",
             })
         try:
-            prepared = self.engine._assemble(transaction, simulation, expected_operations)
+            prepared = self.engine._assemble(
+                transaction, simulation, expected_operations, fee_bump=self.engine.fee_bump,
+            )
+            maximum_fee = self.engine.submission_fee(prepared)
         except AquariusError as exc:
             exc.diagnostics = {**context, "stage": "assembly", "reason": "assembly_failed"}
             raise
         return PreparedLimitOrderFill(
             order=record,
             receipt=receipt,
-            maximum_fee=prepared.transaction.fee,
+            maximum_fee=maximum_fee,
             transaction_xdr=prepared.to_xdr(),
             _transaction=prepared,
             _client=self,
@@ -1007,8 +1017,6 @@ class AquariusClient:
                     scval.to_address(order.maker),
                     scval.to_address(order.settlement_address),
                 ],
-                # No signing (including restoration) before allowance limits pass.
-                allow_restore=False,
             )
             current_allowances[token] = scval.from_int128(value)
         args = build_onchain_placement_args(order, current_allowances, xlm_token)

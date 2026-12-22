@@ -1,7 +1,9 @@
 //! Exercise the review/sign boundary with a synthetic registry, Horizon and RPC.
 use aquarius_sdk::{
-    AquariusClient, Asset, Contract, Error, Headroom, Network, RouteFormat, Signer, TxOptions,
+    AquariusClient, Asset, Contract, Error, FeeBump, Headroom, Network, RouteFormat, Signer,
+    TxOptions,
     address::{hex, parse_hash},
+    fee_bump_hash,
     network::network_id,
     order::{OrderStatus, PlacementMode},
     orders::{
@@ -12,10 +14,10 @@ use aquarius_sdk::{
     transport::{Transport, TransportError},
     tx::transaction_hash,
     xdr::{
-        AccountEntry, ContractDataEntry, DecoratedSignature, HostFunction, LedgerEntryData,
-        LedgerKey, OperationBody, ScVal, SequenceNumber, Signature, SignatureHint,
-        SorobanTransactionData, SorobanTransactionMeta, TransactionEnvelope, TransactionMeta,
-        TransactionMetaV3,
+        AccountEntry, ContractDataEntry, DecoratedSignature, FeeBumpTransactionInnerTx,
+        HostFunction, LedgerEntryData, LedgerKey, OperationBody, ScVal, SequenceNumber, Signature,
+        SignatureHint, SorobanTransactionData, SorobanTransactionMeta, TransactionEnvelope,
+        TransactionMeta, TransactionMetaV3, TransactionV1Envelope,
     },
 };
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -140,6 +142,23 @@ fn setup_order(mode: Mode) -> (AquariusClient, Arc<State>, TxOptions, OrderInten
             resource_fee: 0.0,
         });
     (client, state, options, intent)
+}
+
+fn submitted(xdr: &str) -> (TransactionV1Envelope, [u8; 32]) {
+    let net = network_id(NET.passphrase());
+    match from_base64(xdr).unwrap() {
+        TransactionEnvelope::Tx(inner) => {
+            let hash = transaction_hash(&inner.tx, &net);
+            (inner, hash)
+        }
+        TransactionEnvelope::TxFeeBump(outer) => {
+            assert_eq!(outer.signatures.len(), 1);
+            let hash = fee_bump_hash(&outer.tx, &net);
+            let FeeBumpTransactionInnerTx::Tx(inner) = outer.tx.inner_tx;
+            (inner, hash)
+        }
+        _ => panic!(),
+    }
 }
 
 impl Registry {
@@ -319,9 +338,7 @@ impl Transport for Registry {
             "sendTransaction" => {
                 let signed = body["params"]["transaction"].as_str().unwrap();
                 self.state.sent.lock().unwrap().push(signed.to_owned());
-                let TransactionEnvelope::Tx(envelope) = from_base64(signed).unwrap() else {
-                    panic!()
-                };
+                let (envelope, hash) = submitted(signed);
                 assert_eq!(envelope.signatures.len(), 1);
                 let OperationBody::InvokeHostFunction(host) = &envelope.tx.operations[0].body
                 else {
@@ -333,7 +350,6 @@ impl Transport for Registry {
                 self.state
                     .cancellation
                     .store(call.function_name.0.as_slice() == b"cancel", Relaxed);
-                let hash = transaction_hash(&envelope.tx, &network_id(NET.passphrase()));
                 let status = if self.state.lose_submission.swap(false, Relaxed) {
                     return Err(TransportError::Connection);
                 } else if self.state.retry_later.swap(false, Relaxed) {
@@ -348,11 +364,7 @@ impl Transport for Registry {
             "getTransaction" => {
                 self.state.lookups.fetch_add(1, Relaxed);
                 let sent = self.state.sent.lock().unwrap();
-                let TransactionEnvelope::Tx(envelope) = from_base64(sent.last().unwrap()).unwrap()
-                else {
-                    panic!()
-                };
-                let expected = transaction_hash(&envelope.tx, &network_id(NET.passphrase()));
+                let (_, expected) = submitted(sent.last().unwrap());
                 assert_eq!(body["params"]["hash"], hex(&expected));
                 if self.state.lose_confirmation.swap(false, Relaxed) {
                     return Err(TransportError::InvalidResponse);
@@ -536,18 +548,25 @@ impl Signer for SigningWallet {
     }
     fn sign_transaction(&self, unsigned: &str, network: Network) -> Result<String, Error> {
         self.signatures.fetch_add(1, Relaxed);
-        let TransactionEnvelope::Tx(mut envelope) = from_base64(unsigned).unwrap() else {
-            panic!()
-        };
+        let mut envelope: TransactionEnvelope = from_base64(unsigned).unwrap();
         let key = wallet_key();
-        let hash = transaction_hash(&envelope.tx, &network_id(network.passphrase()));
-        envelope.signatures = vec![DecoratedSignature {
+        let net = network_id(network.passphrase());
+        let (hash, signatures) = match &mut envelope {
+            TransactionEnvelope::Tx(inner) => {
+                (transaction_hash(&inner.tx, &net), &mut inner.signatures)
+            }
+            TransactionEnvelope::TxFeeBump(outer) => {
+                (fee_bump_hash(&outer.tx, &net), &mut outer.signatures)
+            }
+            _ => panic!(),
+        };
+        *signatures = vec![DecoratedSignature {
             hint: SignatureHint(key.verifying_key().to_bytes()[28..].try_into().unwrap()),
             signature: Signature(key.sign(&hash).to_bytes().to_vec().try_into().unwrap()),
         }]
         .try_into()
         .unwrap();
-        Ok(to_base64(&TransactionEnvelope::Tx(envelope)))
+        Ok(to_base64(&envelope))
     }
 }
 
@@ -594,6 +613,50 @@ fn place_onchain_recovers_by_hash_after_losing_admission_or_confirmation() {
         assert_eq!(state.sent.lock().unwrap().len(), 1);
         assert_eq!(state.batches.load(Relaxed), 1);
     }
+}
+
+#[test]
+fn fee_bump_placement_retries_the_signed_envelope_and_records_the_outer_hash() {
+    let (client, state, options, params) = setup(Mode::Wallet);
+    let client = client.with_fee_bump(FeeBump::new(1_000).unwrap());
+    let mut order = client
+        .limit_orders()
+        .unwrap()
+        .with_guard(GUARD)
+        .prepare(options.source, false, params)
+        .unwrap();
+    let wallet = SigningWallet {
+        maker: options.source,
+        signatures: AtomicUsize::new(0),
+    };
+    let timeout = std::time::Duration::from_secs(3);
+    state.retry_later.store(true, Relaxed);
+    state.lose_confirmation.store(true, Relaxed);
+    for _ in 0..2 {
+        let Err(Error::UnknownSubmission(hash)) = order.place_onchain(&options, &wallet, timeout)
+        else {
+            panic!()
+        };
+        let (_, expected) = submitted(&state.sent.lock().unwrap()[0]);
+        assert_eq!(hash, hex(&expected));
+    }
+    let PlacementResult::Placed(record) = order.place_onchain(&options, &wallet, timeout).unwrap()
+    else {
+        panic!()
+    };
+    let sent = state.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
+    let (inner, hash) = submitted(&sent[0]);
+    assert_ne!(
+        hash,
+        transaction_hash(&inner.tx, &network_id(NET.passphrase()))
+    );
+    assert_eq!(
+        record.placement_transaction_hash(),
+        Some(hex(&hash).as_str())
+    );
+    assert_eq!(wallet.signatures.load(Relaxed), 2);
 }
 
 #[test]

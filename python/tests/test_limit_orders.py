@@ -113,8 +113,7 @@ def test_placement_fails_closed_before_signing(failure, action):
         settlement=DRAFT["settlement_address"], batcher=BATCHER,
     ))
     order = replace(validate(), _client=client)
-    def read(_contract, fn, _args, **kwargs):
-        assert kwargs["allow_restore"] is False
+    def read(_contract, fn, _args):
         if failure == "rpc_error":
             raise AquariusError("fixture RPC unavailable")
         return scval.to_uint128(5_000_000) if fn == "get_executor_reward" else scval.to_int128(2**127 - 1)

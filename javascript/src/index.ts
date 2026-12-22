@@ -6,6 +6,7 @@
  */
 
 export { Asset, XLM } from "./assets.js";
+export { buildFeeBump } from "./fee-bump.js";
 export { authorizedInvocation, sourceAccountEntry } from "./authorization.js";
 export {
   AquariusClient,
@@ -24,6 +25,7 @@ export {
 } from "./client.js";
 export { batchCallScVal, type BatchCall } from "./batch.js";
 export type { Signer } from "./signer.js";
+export type { FeeBump } from "./submit.js";
 export { FeeCollector, type ClaimedFees } from "./collector.js";
 export type { CreateLockParams } from "./locker.js";
 export {

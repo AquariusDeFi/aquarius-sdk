@@ -472,56 +472,85 @@ test("registry transport encodes opaque cursors and bounds signed-proof requests
   assert.deepEqual(JSON.parse(options.body), { authorization_xdr: detached.authorization_xdr });
 });
 
-test("client transaction placement retries the identical signed envelope after a lost RPC response", async () => {
-  const key = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 7));
-  const sign = mock.fn(async (raw) => {
-    const transaction = new Transaction(raw, Networks.TESTNET);
-    transaction.sign(key);
-    return transaction.toXDR();
+for (const mode of ["ordinary", "sponsored", "sponsored and already confirmed"]) {
+  test(`placement retries the original envelope after a lost response: ${mode}`, async () => {
+    const key = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 7));
+    const sign = mock.fn(async (raw) => {
+      const transaction = new Transaction(raw, Networks.TESTNET);
+      transaction.sign(key);
+      return transaction.toXDR();
+    });
+    const sponsor = Keypair.random();
+    const sponsorSign = mock.fn(raw => {
+      const tx = TransactionBuilder.fromXDR(raw, Networks.TESTNET);
+      tx.sign(sponsor);
+      return tx.toXDR();
+    });
+    const sponsored = mode !== "ordinary";
+    const client = new AquariusClient({
+      network: "testnet",
+      signer: { publicKey: () => key.publicKey(), sign },
+      limitOrders: { settlement: onchain.settlement_address },
+      feeBump: sponsored ? {
+        maxFee: 1_000_000n,
+        feeSource: { publicKey: () => sponsor.publicKey(), sign: sponsorSign },
+      } : undefined,
+    });
+    client.fetchHorizonAccount = async () => ({
+      balances: [],
+      signers: [{ key: key.publicKey(), type: "ed25519_public_key", weight: 1 }],
+      thresholds: { low_threshold: 1, med_threshold: 1, high_threshold: 1 },
+    });
+    client.server.getLatestLedger = async () => ({ sequence: 100 });
+    let confirmed = false;
+    const queries = [];
+    client.server.getTransaction = async hash => {
+      queries.push(hash);
+      return confirmed ? { status: "SUCCESS", ledger: 105, createdAt: "1793782319" } : { status: "NOT_FOUND" };
+    };
+    client.api.createLimitOrderDraft = async (_, request) => onchainDraft(request);
+    client.limitOrders.getSettlementConfig = async () => ({
+      maxOrderTtl: 1000,
+      executorRewardXlm: "5000000",
+    });
+    client.limitOrders.buildPlacementTransaction = async () =>
+      new TransactionBuilder(new Account(key.publicKey(), "1"), {
+        fee: "100",
+        networkPassphrase: Networks.TESTNET,
+      })
+        .addOperation(Operation.manageData({ name: "test", value: "order" }))
+        .setTimeout(300)
+        .build()
+        .toXDR();
+    const envelopes = [];
+    client.engine.submitSignedTransaction = async (transaction) => {
+      envelopes.push(transaction.toXDR());
+      if (envelopes.length === 1) {
+        confirmed = mode === "sponsored and already confirmed";
+        throw new Error("RPC response lost");
+      }
+      confirmed = true;
+      return { txHash: Buffer.from(transaction.hash()).toString("hex") };
+    };
+    const prepared = await client.limitOrders.prepare(setup("transaction").params);
+    if (sponsored) {
+      await assert.rejects(prepared.place({ submitTransaction: () => assert.fail() }), /External placement/);
+    }
+    await assert.rejects(prepared.place(), /RPC response lost/);
+    const order = await prepared.place();
+    assert.equal(order.status, "OPEN");
+    assert.equal(sign.mock.callCount(), 1);
+    assert.equal(sponsorSign.mock.callCount(), sponsored ? 1 : 0);
+    assert.equal(envelopes.length, mode === "sponsored and already confirmed" ? 1 : 2);
+    assert.equal(new Set(envelopes).size, 1);
+    const submitted = TransactionBuilder.fromXDR(envelopes[0], Networks.TESTNET);
+    assert.equal(submitted.feeSource, sponsored ? sponsor.publicKey() : undefined);
+    const expected = Buffer.from(submitted.hash()).toString("hex");
+    assert.deepEqual([...new Set(queries)], [expected]);
+    assert.equal(order.placementTransactionHash, expected);
+    assert.equal(order.placementLedger, 105);
   });
-  const client = new AquariusClient({
-    network: "testnet",
-    signer: { publicKey: () => key.publicKey(), sign },
-    limitOrders: { settlement: onchain.settlement_address },
-  });
-  client.fetchHorizonAccount = async () => ({
-    balances: [],
-    signers: [{ key: key.publicKey(), type: "ed25519_public_key", weight: 1 }],
-    thresholds: { low_threshold: 1, med_threshold: 1, high_threshold: 1 },
-  });
-  client.server.getLatestLedger = async () => ({ sequence: 100 });
-  let confirmed = false;
-  client.server.getTransaction = async () =>
-    confirmed ? { status: "SUCCESS", ledger: 105, createdAt: "1793782319" } : { status: "NOT_FOUND" };
-  client.api.createLimitOrderDraft = async (_, request) => onchainDraft(request);
-  client.limitOrders.getSettlementConfig = async () => ({
-    maxOrderTtl: 1000,
-    executorRewardXlm: "5000000",
-  });
-  client.limitOrders.buildPlacementTransaction = async () =>
-    new TransactionBuilder(new Account(key.publicKey(), "1"), {
-      fee: "100",
-      networkPassphrase: Networks.TESTNET,
-    })
-      .addOperation(Operation.manageData({ name: "test", value: "order" }))
-      .setTimeout(300)
-      .build()
-      .toXDR();
-  const envelopes = [];
-  client.engine.submitSignedTransaction = async (transaction) => {
-    envelopes.push(transaction.toXDR());
-    if (envelopes.length === 1) throw new Error("RPC response lost");
-    confirmed = true;
-    return { txHash: Buffer.from(transaction.hash()).toString("hex") };
-  };
-  const prepared = await client.limitOrders.prepare(setup("transaction").params);
-  await assert.rejects(prepared.place(), /RPC response lost/);
-  const order = await prepared.place();
-  assert.equal(order.status, "OPEN");
-  assert.equal(sign.mock.callCount(), 1);
-  assert.equal(envelopes[0], envelopes[1]);
-  assert.equal(order.placementLedger, 105);
-});
+}
 
 test("a local Keypair uses detached authorization without requiring a wallet adapter", async () => {
   const key = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 8));

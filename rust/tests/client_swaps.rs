@@ -190,7 +190,7 @@ fn swap_preview_uses_the_simulated_amount_then_submission_requires_a_status_chec
                 amount_out
             }
         );
-        assert_eq!(prepared.maximum_fee(), OPTIONS.base_fee + 400);
+        assert_eq!(prepared.maximum_fee(), u64::from(OPTIONS.base_fee) + 400);
         assert_eq!(prepared.simulation_ledger(), 333);
         let signed = with_signature(&prepared.unsigned_xdr());
         assert_eq!(&signed.tx, prepared.transaction());

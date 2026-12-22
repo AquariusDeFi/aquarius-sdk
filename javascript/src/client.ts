@@ -1,6 +1,6 @@
 import { Buffer } from "buffer";
 
-import { Address, Asset as StellarAsset, Keypair, Operation, Transaction, hash, nativeToScVal, scValToNative, rpc, xdr } from "@stellar/stellar-sdk";
+import { Address, Asset as StellarAsset, FeeBumpTransaction, Keypair, Operation, Transaction, hash, nativeToScVal, scValToNative, rpc, xdr } from "@stellar/stellar-sdk";
 
 import { ApiClient, FindPathResponse, HTTP_TIMEOUT_MS, parseFindPathResponse, ParsedRoute, SplitEndpointUnavailableError } from "./api.js";
 import { Asset } from "./assets.js";
@@ -37,7 +37,7 @@ import {
   validateLimitOrderLifetime,
 } from "./limit-orders.js";
 import { assertLimitOrderSignatures, assertLimitOrderTransaction } from "./limit-order-transaction.js";
-import type { LimitOrderTransactionResult } from "./limit-order-prepared.js";
+import type { LimitOrderTransactionResult, PreparedLimitOrderActions } from "./limit-order-prepared.js";
 import { LimitOrderManager, type LimitOrderAccount } from "./limit-order-manager.js";
 import { CreateLockParams, createLockError, createLockPlan, positionIdArg, withdrawCalls } from "./locker.js";
 import { NETWORKS, NetworkConfig } from "./networks.js";
@@ -51,8 +51,8 @@ import {
   resolveAmounts,
   sortTokenIds,
 } from "./pool.js";
-import { Signer, signTransaction } from "./signer.js";
-import { ConfirmedTx, SubmitEngine } from "./submit.js";
+import { Signer } from "./signer.js";
+import { ConfirmedTx, FeeBump, SubmitEngine, feeSignerAccount } from "./submit.js";
 
 export interface AquariusConfig {
   network: "mainnet" | "testnet";
@@ -85,11 +85,16 @@ export interface AquariusConfig {
    * Fraction of the simulated Soroban resource fee added on top of it before
    * signing. Default 0.5 (50%); 0 disables. The declared resource fee is a
    * cap and unused fee is refunded, so headroom costs nothing unless the
-   * transaction needs it at apply time. The source account must still hold
+   * transaction needs it at apply time. The fee payer must still hold
    * the full declared fee (inclusion + resource + headroom): it is debited
    * before execution and the unused part is refunded after apply.
    */
   resourceFeeHeadroom?: number;
+  /**
+   * Wrap every SDK submission in a fee bump, including automatic restores.
+   * Each envelope has its own fee cap. Disabled by default.
+   */
+  feeBump?: FeeBump;
   /**
    * Fraction of the simulated CPU instructions added on top of them before
    * signing, capped at the network's per-transaction limit. Default 0.25
@@ -298,11 +303,12 @@ export class AquariusClient {
         createSubmitter: () => this.limitOrderSubmitter(),
         readBatch: calls => this.readBatch(calls, config.batcher ?? this.network.batch),
         readContract: (contract, method, args) => this.readContract(contract, method, args),
-        prepare: (maker, operation) => {
+        feeBump: this.engine.usesFeeBump,
+        prepare: (maker, operation, feeBump) => {
           if (this.requireSigner().publicKey() !== maker) {
             throw new AquariusError("The signer is not the limit-order maker.");
           }
-          return this.engine.prepare(maker, () => operation);
+          return this.engine.prepare(maker, () => operation, feeBump ? this.signer : undefined);
         },
       });
     }
@@ -331,6 +337,9 @@ export class AquariusClient {
       governIceProxy: config.contracts?.governIceProxy ?? preset.governIceProxy,
     };
     this.api = new ApiClient(this.network.apiUrl);
+    if (config.feeBump !== undefined && config.signer !== undefined) {
+      feeSignerAccount(config.signer);
+    }
     this.server = new rpc.Server(this.network.rpcUrl);
     let timeout: number | null;
     if (config.timeoutSeconds === undefined) {
@@ -345,6 +354,7 @@ export class AquariusClient {
       timeout,
       config.resourceFeeHeadroom,
       config.instructionHeadroom,
+      config.feeBump,
     );
     this.signer = config.signer;
     this.limitOrderConfig = config.limitOrders
@@ -1568,7 +1578,7 @@ export class AquariusClient {
     return new PreparedLimitOrderFill(
       record,
       receipt,
-      BigInt(prepared.fee),
+      this.engine.maximumFee(prepared),
       prepared.toXDR(),
       async () => {
         const result = await this.engine.signAndSubmit(prepared, signer);
@@ -1594,22 +1604,27 @@ export class AquariusClient {
     simulation: rpc.Api.SimulateTransactionSuccessResponse,
     operation: xdr.Operation,
   ): Promise<import("@stellar/stellar-sdk").Transaction> {
-    return this.engine.assemble(transaction, operation, simulation);
+    return this.engine.assemble(transaction, operation, simulation, this.signer);
   }
 
-  private limitOrderSubmitter(): (transactionXdr: string) => Promise<LimitOrderTransactionResult> {
-    let signed: Transaction | undefined;
+  private limitOrderSubmitter(): PreparedLimitOrderActions["submitTransaction"] {
+    let signed: Transaction | FeeBumpTransaction | undefined;
     let originalXdr: string | undefined;
-    return async transactionXdr => {
+    return async (transactionXdr, onFeeBump) => {
       if (originalXdr !== transactionXdr) {
         signed = undefined;
         originalXdr = transactionXdr;
       }
       const transaction = new Transaction(transactionXdr, this.network.passphrase);
-      const hash = Buffer.from(transaction.hash()).toString("hex");
-      const confirmation = (
-        result: rpc.Api.GetTransactionResponse,
-      ): LimitOrderTransactionResult | undefined => {
+      const confirmation = async (tx: Transaction | FeeBumpTransaction): Promise<LimitOrderTransactionResult | undefined> => {
+        const hash = Buffer.from(tx.hash()).toString("hex");
+        const result = await this.server.getTransaction(hash).catch(error => {
+          if (!(tx instanceof FeeBumpTransaction)) throw error;
+          const unknown = new AquariusError("Could not confirm the fee bump placement.", hash);
+          unknown.cause = error;
+          throw unknown;
+        });
+        this.engine.checkConfirmation(result, hash);
         if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) {
           return {
             status: "confirmed",
@@ -1624,30 +1639,42 @@ export class AquariusClient {
         }
         return undefined;
       };
-      const previous = confirmation(await this.server.getTransaction(hash));
-      if (previous) return previous;
+      // The outer hash binds the inner signatures, so it only exists after
+      // signing. Retain the signed envelope across unknown submission results.
+      if (signed || !this.engine.usesFeeBump) {
+        const previous = await confirmation(signed ?? transaction);
+        if (previous) {
+          if (signed instanceof FeeBumpTransaction) onFeeBump(signed);
+          return previous;
+        }
+      }
       const signer = this.requireSigner();
+      const checkInner = async (inner: Transaction) => {
+        const checked = assertLimitOrderTransaction(transaction, inner.toXDR());
+        assertLimitOrderSignatures(checked, await this.fetchHorizonAccount(transaction.source));
+      };
       if (signer.publicKey() !== transaction.source) {
         throw new AquariusError("The connected account changed. Review the order again.");
       }
       if (!signed) {
-        signed = assertLimitOrderTransaction(
-          transaction,
-          (await signTransaction(signer, transaction, this.network.passphrase)).toXDR(),
-        );
-      }
-      try {
-        assertLimitOrderSignatures(signed, await this.fetchHorizonAccount(transaction.source));
-      } catch (error) {
-        signed = undefined;
-        throw error;
+        signed = await this.engine.signForSubmission(transaction, signer, checkInner);
+      } else {
+        await checkInner(signed instanceof FeeBumpTransaction ? signed.innerTransaction : signed);
       }
       if (signer.publicKey() !== transaction.source) {
         throw new AquariusError("The connected account changed. Review the order again.");
       }
+      if (signed instanceof FeeBumpTransaction) {
+        this.engine.checkSigners(transaction.source, signer);
+        onFeeBump(signed);
+      }
       await this.engine.submitSignedTransaction(signed);
-      const result = confirmation(await this.server.getTransaction(hash));
-      if (!result) throw new AquariusError("The placement transaction is not confirmed yet.", hash);
+      const result = await confirmation(signed);
+      if (!result) {
+        throw new AquariusError(
+          "The placement transaction is not confirmed yet.", Buffer.from(signed.hash()).toString("hex"),
+        );
+      }
       return result;
     };
   }

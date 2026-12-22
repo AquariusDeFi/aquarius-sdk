@@ -124,13 +124,12 @@ impl SwapResourceLimits {
             .map(|s| scval::from_base64(s).ok_or(Error::Invalid("bad diagnostic event")))
             .collect::<Result<Vec<_>, _>>()?;
         let value = crate::prepare::result_value(sim)?;
-        assert_swap_resources(
-            &crate::tx::envelope(prepared.transaction()),
-            prepared.network(),
-            &events,
-            &value,
-            self,
-        )
+        let tx = crate::tx::envelope(prepared.transaction());
+        let tx = match (prepared.fee_bump, tx) {
+            (Some(plan), TransactionEnvelope::Tx(inner)) => plan.envelope(inner),
+            (_, tx) => tx,
+        };
+        assert_swap_resources(&tx, prepared.network(), &events, &value, self)
     }
 }
 
@@ -169,8 +168,13 @@ pub fn assert_swap_resources(
     if network != limits.network {
         return Err(Error::Invalid("network mismatch"));
     }
-    let TransactionEnvelope::Tx(v1) = envelope else {
-        return Err(Error::Invalid("expected a v1 swap transaction"));
+    let (v1, extra_signatures) = match envelope {
+        TransactionEnvelope::Tx(v1) => (v1, 0),
+        TransactionEnvelope::TxFeeBump(outer) => {
+            let stellar_xdr::FeeBumpTransactionInnerTx::Tx(inner) = &outer.tx.inner_tx;
+            (inner, 20 - outer.signatures.len())
+        }
+        _ => return Err(Error::Invalid("expected a v1 swap transaction")),
     };
     let TransactionExt::V1(data) = &v1.tx.ext else {
         return Err(Error::Invalid("missing Soroban resources"));
@@ -199,7 +203,8 @@ pub fn assert_swap_resources(
     } else {
         length
     };
-    let signed_size = scval::to_xdr(envelope).len() + (20 - v1.signatures.len()) * 72;
+    let signed_size =
+        scval::to_xdr(envelope).len() + (20 - v1.signatures.len() + extra_signatures) * 72;
     let event_bytes = scval::to_xdr(retval).len()
         + events
             .iter()

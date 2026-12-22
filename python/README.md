@@ -329,9 +329,11 @@ receipt, maker minimum and exact execution fee.
 
 Preparation uses enforced authorization, preserves the maker's signed proof,
 and applies the configured CPU and resource fee headroom. `prepared.maximum_fee`
-is the assembled transaction's maximum fee. A fill is prepared even when that
-fee is at or above the execution reward. Successful simulation
-data may include automatic restoration entries and a restore preamble; fill
+includes the full outer bid when [fee bumps](#fee-bumps) are enabled. In
+that case `prepared.transaction_xdr` holds the unsigned inner transaction,
+which needs the outer envelope built by `prepared.execute()`. A fill is
+prepared even when that fee is at or above the execution reward. Successful
+simulation data may include automatic restoration entries and a restore preamble. Fill
 preparation retains those entries in the invocation's transaction data without
 building or submitting a separate restore. Unsigned placement and cancellation
 builders also never sign or submit a restore transaction.
@@ -505,8 +507,9 @@ aqua.contract_call("claim", *args, auth=[entry])
 
 Pass `auth=[]` when the call requires no authorization; the empty list remains
 empty after assembly. Reads and estimates can still use recording simulation,
-but their recorded auth never enters a transaction for signing. Archived-state
-restoration remains a separate footprint operation when a signer is available.
+but their recorded auth never enters a transaction for signing. Reads and
+unsigned builds never sign or submit a separate restore. Direct writes can
+restore archived entries before retrying simulation.
 
 ## Infrastructure
 
@@ -541,8 +544,8 @@ short and fail the transaction on-chain with
 before signing (also to automatic restore transactions and to
 `quote.build_transaction()`), so wallets see and sign the final fee.
 
-The source account must hold the full declared fee — inclusion fee plus
-resource fee plus headroom: it is debited before execution, and the unused part
+The fee payer must hold the full declared fee, including the inclusion bid,
+resource fee and headroom. It is debited before execution and the unused part
 is refunded after apply. When spending the whole XLM balance, leave that margin.
 Re-preparing the XDR from `quote.build_transaction()` with stellar-sdk's own
 `prepare_transaction` re-simulates and replaces the resource fee, which drops the
@@ -562,6 +565,61 @@ the simulated instructions.
 ```python
 aqua = AquariusClient(network="mainnet", signer=signer, instruction_headroom=0.4)
 ```
+
+### Fee bumps
+
+Fee bumps are disabled by default on both networks. Enable them per client
+to sponsor fees or pay a Soroban resource fee above the ordinary 32-bit
+limit. Every direct submission from that client uses a fee bump, even
+when the ordinary fee would fit.
+
+```python
+from aquarius import AquariusClient, FeeBump
+
+aqua = AquariusClient(
+    network="testnet",
+    signer=trader,
+    fee_bump=FeeBump(max_fee=10_000_000),  # up to 1 XLM, paid by the trader
+)
+```
+
+For a separate payer, use `FeeBump(max_fee=10_000_000, fee_source=sponsor)`.
+The trader signs the inner transaction and keeps control of the operations
+and sequence number. The payer signs the outer envelope. By default the
+trader signs both.
+Each signer can be a local `Keypair` or an XDR wallet. The payer's wallet
+must support signing fee bump envelopes, including the signed inner transaction.
+
+`max_fee` is an integer from 1 to 2⁵⁰ stroops. It caps the **total per
+envelope**, including the Soroban resource budget and `base_fee` for each
+inner operation plus one more for the fee bump. The SDK trims optional
+headroom to fit and rejects a required bid above the cap before signing
+that envelope. A separate restore or a fresh swap after a slippage failure
+has its own budget. Limit which operations a sponsored client may execute.
+
+The receipt identifies the outer transaction. If confirmation is uncertain,
+check that hash before creating a new transaction. Unsigned builders such
+as `quote.build_transaction()` keep the ordinary fee field and reject an
+unrepresentable fee. They never request signatures or pay for a restore.
+
+#### One signed transaction
+
+To pay for one transaction without changing the client, review the signed
+Stellar v1 transaction and its network, then build an unsigned outer envelope.
+This example uses a local payer keypair. Both calls run offline.
+
+```python
+from aquarius import build_fee_bump
+
+outer = build_fee_bump(signed_inner, payer.public_key, base_fee=100_000, max_fee=10_000_000)
+outer.sign(payer)
+```
+
+The inclusion bid is per operation. The cap covers the entire envelope.
+Wrapping preserves the existing signatures and resource budget. To change
+Soroban resources, simulate again and sign a new inner transaction. See
+[Stellar's fee-bump guide](https://developers.stellar.org/docs/build/guides/transactions/fee-bump-transactions)
+for the higher bid required to replace a queued transaction.
 
 ## Amounts
 

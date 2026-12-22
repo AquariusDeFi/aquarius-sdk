@@ -313,6 +313,7 @@ impl std::error::Error for PrepareError {
 #[derive(Clone)]
 pub struct Prepared<T> {
     transaction: Transaction,
+    pub(crate) fee_bump: Option<crate::fee_bump::Plan>,
     network: Network,
     preview: T,
     simulation_ledger: u32,
@@ -335,9 +336,11 @@ impl<T> Prepared<T> {
         network: Network,
         preview: T,
         simulation_ledger: u32,
+        fee_bump: Option<crate::fee_bump::Plan>,
     ) -> Self {
         Self {
             transaction,
+            fee_bump,
             network,
             preview,
             simulation_ledger,
@@ -359,8 +362,10 @@ impl<T> Prepared<T> {
     pub fn preview(&self) -> &T {
         &self.preview
     }
-    pub fn maximum_fee(&self) -> u32 {
-        self.transaction.fee
+    /// Total bid in stroops, including any fee-bump envelope.
+    pub fn maximum_fee(&self) -> u64 {
+        self.fee_bump
+            .map_or(u64::from(self.transaction.fee), |plan| plan.fee)
     }
     pub fn simulation_ledger(&self) -> u32 {
         self.simulation_ledger
@@ -368,6 +373,7 @@ impl<T> Prepared<T> {
     pub fn unsigned_xdr(&self) -> String {
         scval::to_base64(&tx::envelope(&self.transaction))
     }
+    /// Hash for the transaction signer. For fee bumps, track the outer hash after signing.
     pub fn hash(&self) -> [u8; 32] {
         tx::transaction_hash(&self.transaction, &network_id(self.network.passphrase()))
     }
@@ -409,6 +415,7 @@ pub(crate) struct Assembly<'a> {
     pub compute: &'a ComputeCache,
     pub network: Network,
     pub headroom: Headroom,
+    pub fee_bump: Option<&'a crate::FeeBump>,
 }
 
 impl Assembly<'_> {
@@ -494,27 +501,30 @@ impl Assembly<'_> {
         let failed = |detail| error(Stage::Assembly, Reason::AssemblyFailed).detail(detail);
         let min = simulation
             .min_resource_fee
-            .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| failed("invalid minimum resource fee"))?;
-        let mut data: SorobanTransactionData = simulation
+        let data: SorobanTransactionData = simulation
             .transaction_data
             .as_deref()
             .and_then(scval::from_base64)
             .ok_or_else(|| failed("invalid transaction data"))?;
         // Only resources may come from the RPC. The operation and auth stay untouched.
-        data.resource_fee = i64::from(min);
-        transaction.fee = transaction
-            .fee
-            .checked_add(min)
-            .ok_or_else(|| failed("fee overflow"))?;
-        transaction.ext = TransactionExt::V1(data);
-        if self.headroom.instructions != 0.0 {
-            let compute = self.compute.get(self.rpc, Instant::now())?;
-            with_instruction_headroom(&mut transaction, self.headroom.instructions, &compute);
-        }
-        with_resource_fee_headroom(&mut transaction, self.headroom.resource_fee);
+        let compute = if self.headroom.instructions != 0.0 {
+            Some(self.compute.get(self.rpc, Instant::now())?)
+        } else {
+            None
+        };
+        let fee_bump = apply_fees(
+            &mut transaction,
+            data,
+            min,
+            self.headroom,
+            compute.as_ref(),
+            self.fee_bump,
+        )
+        .map_err(failed)?;
         Ok(Prepared {
             transaction,
+            fee_bump,
             network: self.network,
             preview,
             simulation_ledger: ledger,
@@ -523,81 +533,75 @@ impl Assembly<'_> {
     }
 }
 
-fn soroban_data(transaction: &mut Transaction) -> Option<&mut SorobanTransactionData> {
-    match &mut transaction.ext {
-        TransactionExt::V1(data) => Some(data),
-        TransactionExt::V0 => None,
+/// Keep the resource bid in 64 bits until the envelope type and budget are known.
+/// All SDK-built Soroban transactions have one operation.
+pub(crate) fn apply_fees(
+    tx: &mut Transaction,
+    mut data: SorobanTransactionData,
+    minimum: u64,
+    headroom: Headroom,
+    compute: Option<&NetworkCompute>,
+    config: Option<&crate::FeeBump>,
+) -> Result<Option<crate::fee_bump::Plan>, &'static str> {
+    let base_fee = tx.fee;
+    let (cap, inclusion) = match config {
+        Some(config) => (config.max_fee, 2 * u64::from(base_fee)),
+        None => (u64::from(u32::MAX), u64::from(base_fee)),
+    };
+    let resource_limit = cap
+        .checked_sub(inclusion)
+        .ok_or("inclusion fee exceeds fee budget")?;
+    let resource =
+        minimum.max(u64::try_from(data.resource_fee).map_err(|_| "negative resource fee")?);
+    if resource > resource_limit {
+        return Err("required resource fee exceeds fee budget");
     }
+    data.resource_fee = resource as i64;
+    if let Some(compute) = compute {
+        with_instruction_headroom(&mut data, headroom.instructions, compute, resource_limit);
+    }
+    let room = resource_limit - data.resource_fee as u64;
+    let extra = (data.resource_fee as f64 * headroom.resource_fee)
+        .ceil()
+        .min(room as f64);
+    data.resource_fee += extra as i64;
+    tx.fee = if config.is_some() {
+        0
+    } else {
+        base_fee + data.resource_fee as u32
+    };
+    tx.ext = TransactionExt::V1(data);
+    config
+        .map(|c| c.plan(tx, base_fee))
+        .transpose()
+        .map_err(|_| "invalid fee bump bid")
 }
 
-/// `ceil(value * headroom)` in double precision, as the SDK computes it.
-fn ceil_product(value: i64, headroom: f64) -> f64 {
-    (value as f64 * headroom).ceil()
-}
-
-/// Raises the declared instructions by `ceil(instructions * headroom)`, capped at the
-/// network's limit, and the resource and total fees by the compute fee of the added
-/// instructions; unchanged when nothing can be added or the fee would not fit.
+/// Raise the instruction declaration and its accompanying charge only if both fit.
 fn with_instruction_headroom(
-    transaction: &mut Transaction,
+    data: &mut SorobanTransactionData,
     headroom: f64,
     compute: &NetworkCompute,
+    limit: u64,
 ) {
-    let fee = transaction.fee;
-    let Some(data) = soroban_data(transaction) else {
-        return;
-    };
-    if headroom == 0.0 {
-        return;
-    }
     let simulated = i128::from(data.resources.instructions);
-    let wanted = simulated
-        .saturating_add(ceil_product(data.resources.instructions.into(), headroom) as i128);
+    let wanted = simulated.saturating_add((simulated as f64 * headroom).ceil() as i128);
     let declared = wanted.min(i128::from(compute.tx_max_instructions));
     if declared <= simulated {
         return;
     }
     let compute_fee = |instructions: i128| {
         let scaled = instructions * i128::from(compute.fee_rate_per_instructions_increment);
-        // Ceiling division, as Python's `-(-scaled // increment)`.
         -(-scaled).div_euclid(INSTRUCTIONS_INCREMENT)
     };
     let extra = compute_fee(declared) - compute_fee(simulated);
-    let total = i128::from(fee) + extra;
-    if total > i128::from(u32::MAX) {
-        return;
+    let total = i128::from(data.resource_fee) + extra;
+    if total <= i128::from(limit)
+        && let Ok(declared) = u32::try_from(declared)
+    {
+        data.resources.instructions = declared;
+        data.resource_fee = total as i64;
     }
-    let (Ok(declared), Ok(resource_fee), Ok(total)) = (
-        u32::try_from(declared),
-        i64::try_from(i128::from(data.resource_fee) + extra),
-        u32::try_from(total),
-    ) else {
-        return;
-    };
-    data.resources.instructions = declared;
-    data.resource_fee = resource_fee;
-    transaction.fee = total;
-}
-
-/// Raises the declared resource fee and the total fee by `ceil(resource_fee * headroom)`,
-/// capped so the total fee stays within u32.
-pub(crate) fn with_resource_fee_headroom(transaction: &mut Transaction, headroom: f64) {
-    let fee = transaction.fee;
-    let Some(data) = soroban_data(transaction) else {
-        return;
-    };
-    if headroom == 0.0 {
-        return;
-    }
-    let room = u32::MAX - fee;
-    let wanted = data.resource_fee as f64 * headroom;
-    let extra = if wanted >= f64::from(room) {
-        i64::from(room)
-    } else {
-        wanted.ceil() as i64
-    };
-    data.resource_fee += extra;
-    transaction.fee = fee + u32::try_from(extra).expect("the extra fee fits the room");
 }
 
 const TRUSTLINE_MARKER: &str = "trustline entry is missing";

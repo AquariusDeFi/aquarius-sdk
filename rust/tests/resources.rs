@@ -252,6 +252,31 @@ fn shared_network_and_malformed_settings_are_rejected() {
 }
 
 #[test]
+fn fee_bump_size_includes_room_for_both_signature_lists() {
+    use aquarius_sdk::{
+        scval::to_xdr,
+        xdr::{FeeBumpTransactionEnvelope, FeeBumpTransactionInnerTx},
+    };
+    let TransactionEnvelope::Tx(inner) = transaction() else {
+        panic!()
+    };
+    let remaining = 40 - inner.signatures.len();
+    let mut bump = FeeBumpTransactionEnvelope::default();
+    bump.tx.inner_tx = FeeBumpTransactionInnerTx::Tx(inner);
+    let envelope = TransactionEnvelope::TxFeeBump(bump);
+    let size = (to_xdr(&envelope).len() + remaining * 72) as u32;
+    let (events, value) = invocation();
+    let mut current = limits(29);
+    current.transaction_size_bytes = size;
+    assert_swap_resources(&envelope, NET, &events, &value, &current).unwrap();
+    current.transaction_size_bytes -= 1;
+    assert!(matches!(
+        assert_swap_resources(&envelope, NET, &events, &value, &current),
+        Err(Error::ResourceLimit { resource: "transaction size", used, .. }) if used == u64::from(size)
+    ));
+}
+
+#[test]
 fn shared_meter_limits_accept_equality_and_report_exact_excess() {
     let tx = transaction();
     let (events, value) = invocation();

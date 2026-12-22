@@ -77,10 +77,10 @@ Soroban transactions declare the simulated resource fee plus a headroom —
 `resource_fee_headroom` / `resourceFeeHeadroom`, default `0.5` (+50%), `0`
 disables. The declared resource fee is a cap and the unused part is refunded,
 so the headroom costs nothing unless state changes between simulation and
-apply make the transaction need it. The source account must still hold the
-full declared fee (inclusion + resource + headroom): it is debited before
-execution and the unused part refunded after apply, so leave that margin when
-spending the whole XLM balance. Re-preparing the XDR from
+apply make the transaction need it. The fee payer needs enough XLM for the
+full bid, including the resource fee, headroom and inclusion fee. The network
+debits the bid before execution and refunds the unused portion after apply.
+Re-preparing the XDR from
 `build_transaction()` / `buildTransaction()` with stellar-sdk's own
 `prepare_transaction` / `prepareTransaction` drops the headroom.
 
@@ -107,10 +107,19 @@ read-only and fails on-chain once time has advanced. The method polls the RPC's
 `AquariusError` after a timeout (default 30 s). The SDK never waits on its own:
 simulations, reads and writes do not poll.
 
+## Optional fee bumps
+
+Ordinary transactions remain the default on both networks. For a single
+signed transaction, use the offline fee-bump builder. For repeated use,
+enable fee bumps on a dedicated client with a per-transaction limit in
+stroops. The original signer pays unless you specify another fee payer.
+See [Python](python/README.md#fee-bumps), [TypeScript](javascript/README.md#fee-bumps)
+and [Rust](rust/README.md#fee-bumps).
+
 ## Design principles
 
 1. **Two-phase everything.** `quote()` → `Quote.execute()`. UIs show before they commit; the quote object carries everything needed to execute, so what you quoted is what you execute.
-2. **Reads never need a signer.** Writes take one injected signer abstraction — a `Keypair` or a wallet-adapter callback. The SDK never accepts a raw secret string where avoidable and never stores keys.
+2. **Reads never need a signer.** Writes accept a `Keypair` or a wallet adapter. A separate fee payer is optional. The SDK never accepts a raw secret string where avoidable and never stores keys.
 3. **Escape hatches at every layer.** `Quote.buildTransaction()` returns unsigned XDR; `client.contract.call()` invokes the router raw; `client.api` is the typed REST client. The SDK wraps, it never traps.
 4. **Protocol details are the SDK's problem.** `swaps_chain` encoding, token-vector sorting, pool hashes, transaction meta v3/v4, u128 conversion — none of these exist in the public surface.
 5. **Typed errors that encode what we know.** Guard failures raise `SlippageError` ("re-quote and retry"), kill switches raise `PausedError` ("not your bug"), missing routes raise `NoRouteError`.

@@ -65,7 +65,7 @@ def test_ice_reads_preserve_precision_without_authorizing_a_restore():
                                 ("upvote", "retained", "get_retained_balance")]:
         assert client.ice.balance(owner, proxy, part) == power
         client._read_contract.assert_called_with(getattr(client.ice.contracts, proxy), method,
-                                                 [scval.to_address(owner)], allow_restore=False)
+                                                 [scval.to_address(owner)])
 
     client._read_contract.return_value = scval.to_vec([scval.to_vec([
         scval.to_address(DELEGATE), scval.to_uint32(2500000), scval.to_uint64(power),

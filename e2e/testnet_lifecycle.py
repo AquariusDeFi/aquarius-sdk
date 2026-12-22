@@ -10,7 +10,7 @@ import time
 
 from stellar_sdk import Keypair, TransactionEnvelope
 
-from aquarius import AquariusClient, AquariusError, Asset, StaleSimulationError, XLM, snap_tick
+from aquarius import AquariusClient, AquariusError, Asset, FeeBump, StaleSimulationError, XLM, snap_tick
 
 AQUA = Asset.classic("AQUA", "GAHPYWLK6YRN7CVYZOO4H3VDRZ7PVF5UJGLZCSPAEIKJE2XSWF5LAGER")
 EXPLORER = "https://stellar.expert/explorer/testnet/tx/"
@@ -35,7 +35,11 @@ def retry_stale(thunk):
 
 
 keypair = Keypair.random()
-client = AquariusClient(network="testnet", signer=keypair)
+# Storage rent on testnet can exceed the ordinary uint32 transaction fee.
+# Only this disposable account pays, up to 20,000 testnet XLM per envelope.
+client = AquariusClient(
+    network="testnet", signer=keypair, fee_bump=FeeBump(max_fee=20_000 * 10_000_000)
+)
 print(f"throwaway account: {keypair.public_key}")
 
 client.fund_with_friendbot()

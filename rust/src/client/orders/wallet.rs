@@ -6,7 +6,7 @@ use super::{
     RecordContext, TxOptions, address_strkey, assert_limit_order_signatures, hex,
     normalize_signed_auth_entry, order, placement, tx,
 };
-use crate::{Network, Signer, rpc::SendStatus};
+use crate::{Network, Signer, fee_bump::Signed, rpc::SendStatus};
 use serde_json::{Value, json};
 use std::{
     fmt,
@@ -297,8 +297,17 @@ struct PlacementTransaction {
 
 enum SubmissionState {
     Unsigned,
-    RetryLater(String),
-    Submitted(String),
+    RetryLater(Signed),
+    Submitted(Signed),
+}
+
+impl PlacementTransaction {
+    fn hash(&self) -> [u8; 32] {
+        match &self.state {
+            SubmissionState::Unsigned => self.prepared.hash(),
+            SubmissionState::RetryLater(tx) | SubmissionState::Submitted(tx) => tx.hash,
+        }
+    }
 }
 
 /// Immutable review details and retry state. Reuse this value to avoid
@@ -473,6 +482,7 @@ impl PreparedLimitOrder<'_> {
 
     /// Delegate submission to an external signing flow. Its receipt must be
     /// for the exact prepared transaction. Keep a pending transaction for retry.
+    /// For fee bumps use `place_onchain` so the SDK can verify the outer hash.
     pub fn place_onchain_with(
         &mut self,
         options: &TxOptions,
@@ -480,7 +490,12 @@ impl PreparedLimitOrder<'_> {
     ) -> Result<PlacementResult, Error> {
         self.place_transaction(options, |tx| {
             if !matches!(tx.state, SubmissionState::Unsigned) {
-                return Err(Error::UnknownSubmission(hex(&tx.prepared.hash())));
+                return Err(Error::UnknownSubmission(hex(&tx.hash())));
+            }
+            if tx.prepared.fee_source().is_some() {
+                return Err(Error::Invalid(
+                    "fee bumps require signed placement envelopes",
+                ));
             }
             submit(&tx.prepared)
         })
@@ -512,7 +527,6 @@ impl PreparedLimitOrder<'_> {
             Some(_) => self.recheck()?,
         }
         let tx = self.transaction.as_mut().expect("prepared transaction");
-        let expected = tx.prepared.hash();
         let receipt = match submit(tx) {
             Ok(receipt) => receipt,
             Err(error @ (Error::Failed { .. } | Error::SubmissionRejected(_))) => {
@@ -521,6 +535,7 @@ impl PreparedLimitOrder<'_> {
             }
             Err(error) => return Err(error),
         };
+        let expected = tx.hash();
         match receipt {
             WalletReceipt::Failed => {
                 self.transaction = None;
@@ -567,36 +582,43 @@ impl PreparedLimitOrder<'_> {
                 return Err(Error::Invalid("wallet account changed"));
             }
             let tx = &pending.prepared;
-            let hash = tx.hash();
-            let confirm = |signed: &str| {
+            let confirm = |signed: &Signed| {
                 if Instant::now() >= deadline {
-                    return Err(Error::UnknownSubmission(hex(&hash)));
+                    return Err(Error::UnknownSubmission(hex(&signed.hash)));
                 }
-                let result = client.poll(&hash, deadline, Some(signed))?;
+                let result = client.poll(&signed.hash, deadline, Some(&signed.xdr))?;
                 Ok(WalletReceipt::Confirmed {
                     hash: result.hash,
                     ledger: result.ledger,
                 })
             };
+            let verify = |inner: &str| {
+                let account = client.account_info(&address_strkey(&tx::account(&maker)))?;
+                assert_limit_order_signatures(tx, inner, &account)
+            };
             let signed = match &pending.state {
                 SubmissionState::Submitted(signed) => return confirm(signed),
-                SubmissionState::RetryLater(signed) => signed.clone(),
+                SubmissionState::RetryLater(signed) => {
+                    verify(&signed.inner_xdr()?)?;
+                    signed.clone()
+                }
                 SubmissionState::Unsigned => {
-                    signer.sign_transaction(&tx.unsigned_xdr(), tx.network())?
+                    client.sign_for_submission(tx, tx.transaction().seq_num.0, signer, verify)?
                 }
             };
             if signer.account() != maker {
                 return Err(Error::Invalid("wallet account changed"));
             }
-            let account = client.account_info(&address_strkey(&tx::account(&maker)))?;
-            assert_limit_order_signatures(tx, &signed, &account)?;
             if Instant::now() >= deadline {
                 return Err(Error::Timeout("wallet signing"));
             }
-            let receipt = match client.submit(tx, &signed) {
+            let receipt = match client.submit(tx, &signed.xdr) {
                 Ok(reply) => match reply.status {
-                    SendStatus::Rejected => return Ok(WalletReceipt::Failed),
+                    SendStatus::Rejected => {
+                        return Err(Error::SubmissionRejected(hex(&signed.hash)));
+                    }
                     SendStatus::TryAgainLater => {
+                        let hash = signed.hash;
                         pending.state = SubmissionState::RetryLater(signed);
                         return Err(Error::UnknownSubmission(hex(&hash)));
                     }

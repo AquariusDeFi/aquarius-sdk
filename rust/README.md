@@ -189,9 +189,54 @@ reward before signing. The SDK applies no reward-based fee cap.
 - `Signer` returns the public account and signs transaction XDR externally.
   `execute` checks the account, network and signed body. Congestion retries
   reuse the signed envelope. An explicit bad-sequence rejection can trigger
-  a new signature. For manual signing use `unsigned_xdr()`, then `submit` once.
+  a new signature. For ordinary manual signing use `unsigned_xdr()`, then
+  `submit` once. Fee bumps require an additional signing step.
 - Track finality with `confirm` or `transaction_status`. If submission is
   uncertain, check the hash from `Error::transaction_hash()` before retrying.
+
+## Fee bumps
+
+Fee bumps are disabled by default on testnet and mainnet. Enable them on a
+dedicated client to wrap each submitted transaction, including small ones.
+The source signs both envelopes by default. This example caps the total bid
+at 1 XLM per envelope.
+
+```rust
+use aquarius_sdk::{AquariusClient, FeeBump, Network};
+
+let client = AquariusClient::new(Network::Testnet)
+    .with_fee_bump(FeeBump::new(10_000_000)?);
+# Ok::<(), aquarius_sdk::Error>(())
+```
+
+For sponsorship, use `FeeBump::new(10_000_000)?.with_fee_source(sponsor)`
+with an owned `Signer + Send + Sync + 'static`. The source signs the inner
+transaction. The sponsor signs the outer envelope and pays the fee. Its
+wallet must support Stellar fee-bump XDR. Review the inner transaction,
+including its operations and authorization, before sponsoring it.
+
+- `max_fee` accepts 1 through 2^50 stroops. The bid includes the Soroban
+  resource fee and `TxOptions::base_fee` for each operation plus one for
+  the wrapper. Set a base fee of at least 100 stroops. The SDK limits
+  headroom to the available budget and fails before signing if the required
+  fee exceeds the cap. A separate restore has its own cap. Multiple
+  transactions can therefore spend more than one cap in total.
+- Review `prepared.maximum_fee()` and `prepared.fee_source()`. The former
+  returns a `u64` total bid. The prepared Soroban inner transaction has a
+  zero fee field and retains its signed resource budget.
+- `execute` checks both wallet responses and tracks the outer hash. For
+  guarded order placement use `place` or `place_onchain`. The receipt-only
+  callback `place_onchain_with` cannot verify the outer hash.
+- For manual signing, sign `prepared.unsigned_xdr()` on the selected network,
+  pass that signed XDR to `prepared.fee_bump_xdr(&signed_inner)?`, then sign
+  the returned outer envelope. Pass the signed outer XDR to `client.submit`.
+  Track the returned hash. `prepared.hash()` identifies the inner transaction.
+- To wrap an already signed Stellar v1 envelope offline, use
+  `build_fee_bump(&signed_inner, fee_source, base_fee, max_fee)?`. The
+  fee source is a 32-byte account key. The helper preserves the signed inner
+  envelope and returns an unsigned `TransactionEnvelope::TxFeeBump`.
+  Use `fee_bump_hash` with the network ID for its outer signing hash. Stellar
+  checks signature validity and account thresholds.
 
 ## Verification
 

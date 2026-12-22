@@ -1,7 +1,11 @@
+import { Buffer } from "buffer";
 import {
   Account,
+  FeeBumpTransaction,
+  Keypair,
   Operation,
   SorobanDataBuilder,
+  StrKey,
   TimeoutInfinite,
   Transaction,
   TransactionBuilder,
@@ -16,7 +20,8 @@ import {
   classifyContractError,
   errorFromDiagnostics,
 } from "./errors.js";
-import { Signer, signTransaction } from "./signer.js";
+import { buildFeeBump, feeBumpBid, validateFeeBumpFees } from "./fee-bump.js";
+import { Signer, signChecked, signTransaction } from "./signer.js";
 
 // Congestion backoff between resubmissions of the same signed transaction.
 // Resubmitting is safe: the network dedupes by transaction hash. Starts fast —
@@ -65,6 +70,7 @@ export const DEFAULT_RESOURCE_FEE_HEADROOM = 0.5;
 export const DEFAULT_INSTRUCTION_HEADROOM = 0.25;
 
 const UINT32_MAX = 4_294_967_295n;
+const MAX_RESOURCE_FEE = 1n << 50n;
 
 /** Soroban charges compute per this many instructions. */
 const INSTRUCTIONS_INCREMENT = 10_000n;
@@ -102,6 +108,7 @@ export function withInstructionHeadroom(
   headroom: number,
   compute: NetworkCompute,
   passphrase: string,
+  feeLimit = UINT32_MAX,
 ): Transaction {
   // XDR values are immutable; edit the wire form and rebuild the envelope.
   const wire = tx.toEnvelope().toXdrObject();
@@ -119,7 +126,8 @@ export function withInstructionHeadroom(
     return (scaled + INSTRUCTIONS_INCREMENT - 1n) / INSTRUCTIONS_INCREMENT;
   };
   const extraFee = computeFee(declared) - computeFee(simulated);
-  if (BigInt(body.fee) + extraFee > UINT32_MAX) return tx;
+  const adjusted = BigInt(body.fee) + extraFee;
+  if (adjusted > UINT32_MAX || adjusted > feeLimit) return tx;
   sorobanData.resources.instructions = declared;
   sorobanData.resourceFee += extraFee;
   body.fee = Number(BigInt(body.fee) + extraFee);
@@ -150,27 +158,55 @@ async function fetchNetworkCompute(server: rpc.Server): Promise<NetworkCompute> 
 /**
  * @internal Raises the declared Soroban resource fee by
  * ceil(resourceFee * headroom) and the total fee by the same amount, so the
- * inclusion fee is unchanged. The increase is capped so the total fee stays
- * within uint32. Transactions without Soroban data are returned as is.
+ * inclusion fee is unchanged. A fee bump carries the inclusion bid
+ * in the outer envelope. Its inner fee is zero (protocol 23 and later).
  */
 export function withResourceFeeHeadroom(
   tx: Transaction,
   headroom: number,
   passphrase: string,
+  deferredFee = 0n,
+  feeBumpLimit?: bigint,
 ): Transaction {
   // XDR values are immutable; edit the wire form and rebuild the envelope.
   const wire = tx.toEnvelope().toXdrObject();
-  if (headroom === 0 || wire.type !== 2 || wire.v1.tx.ext.v !== 1) return tx;
+  if (wire.type !== 2 || wire.v1.tx.ext.v !== 1) return tx;
   const body = wire.v1.tx;
   const sorobanData = wire.v1.tx.ext.sorobanData;
-  const resourceFee = sorobanData.resourceFee;
-  const room = UINT32_MAX - BigInt(body.fee);
+  const inclusion = BigInt(body.fee) - sorobanData.resourceFee;
+  const resourceFee = sorobanData.resourceFee + deferredFee;
   const wanted = Number(resourceFee) * headroom;
+  const budget = feeBumpLimit === undefined ? UINT32_MAX - inclusion : feeBumpLimit - 2n * inclusion;
+  let room = budget - resourceFee;
+  if (room > MAX_RESOURCE_FEE - resourceFee) room = MAX_RESOURCE_FEE - resourceFee;
+  if (room < 0n) throw new AquariusError("Required resource fee exceeds the transaction fee limit");
   const extra = wanted >= Number(room) ? room : BigInt(Math.ceil(wanted));
-  if (extra === 0n) return tx;
   sorobanData.resourceFee = resourceFee + extra;
-  body.fee = Number(BigInt(body.fee) + extra);
+  body.fee = feeBumpLimit === undefined ? Number(inclusion + sorobanData.resourceFee) : 0;
   return new Transaction(xdr.TransactionEnvelope.fromXdrObject(wire), passphrase);
+}
+
+/** Optional fee payment policy for SDK submissions on either network. */
+export interface FeeBump {
+  /** Total maximum per outer envelope, including inclusion bids, in stroops. */
+  readonly maxFee: bigint;
+  /** Separate fee payer. The transaction signer pays when omitted. */
+  readonly feeSource?: Signer;
+}
+
+/** @internal Reject unusable fee signers before asking the other party to sign. */
+export function feeSignerAccount(signer: Signer): string {
+  if (!signer || typeof signer.publicKey !== "function" ||
+      (!("secret" in signer && typeof signer.secret === "function") &&
+       !("sign" in signer && typeof signer.sign === "function")) ||
+      (signer instanceof Keypair && !signer.canSign())) {
+    throw new AquariusError("A fee bump requires a signing Keypair or wallet signer");
+  }
+  const account = signer.publicKey();
+  if (typeof account !== "string" || !StrKey.isValidEd25519PublicKey(account)) {
+    throw new AquariusError("A fee bump requires a Stellar G-address");
+  }
+  return account;
 }
 
 export interface ConfirmedTx {
@@ -197,6 +233,13 @@ export class SubmitEngine {
   /** waitForNextLedger poll interval; static so tests can shrink it. */
   static _nextLedgerPollIntervalMs = NEXT_LEDGER_POLL_INTERVAL_MS;
 
+  private readonly feeBump?: FeeBump;
+  private readonly feeSourceAccount?: string;
+
+  get usesFeeBump(): boolean {
+    return this.feeBump !== undefined;
+  }
+
   constructor(
     private readonly server: rpc.Server,
     private readonly passphrase: string,
@@ -217,9 +260,16 @@ export class SubmitEngine {
      * signing; 0 disables. See DEFAULT_INSTRUCTION_HEADROOM.
      */
     private readonly instructionHeadroom: number = DEFAULT_INSTRUCTION_HEADROOM,
+    feeBump?: FeeBump,
   ) {
     validateHeadroom(resourceFeeHeadroom, "resourceFeeHeadroom");
     validateHeadroom(instructionHeadroom, "instructionHeadroom");
+    if (feeBump !== undefined) {
+      const { maxFee, feeSource } = feeBump ?? {};
+      validateFeeBumpFees(baseFee, maxFee);
+      if (feeSource !== undefined) this.feeSourceAccount = feeSignerAccount(feeSource);
+      this.feeBump = Object.freeze({ maxFee, feeSource });
+    }
   }
 
   private readonly simulationAccounts = new Map<string, Promise<Account>>();
@@ -367,7 +417,39 @@ export class SubmitEngine {
       throw new AquariusError("Simulation returned no contract result");
     }
 
-    return this.assemble(tx, operation(), simulation);
+    return this.assemble(tx, operation(), simulation, signer);
+  }
+
+  // The Stellar builder adds the resource fee to uint32 tx.fee at build
+  // time. Defer that addition on sponsored submissions so the resource
+  // budget stays in the Soroban data while the outer envelope pays it.
+  private assemblyFees(
+    source: string,
+    data: xdr.SorobanTransactionData,
+    minResourceFee: string,
+    signer?: Signer,
+  ) {
+    const minimum = BigInt(minResourceFee);
+    if (minimum < 0n || data.resourceFee < 0n) {
+      throw new AquariusError("Invalid negative resource fee in simulation");
+    }
+    const resourceFee = data.resourceFee > minimum ? data.resourceFee : minimum;
+    const limit = signer ? this.feeBump?.maxFee : undefined;
+    if (limit === undefined) {
+      if (resourceFee + BigInt(this.baseFee) > UINT32_MAX) {
+        throw new AquariusError("Required resource fee exceeds the uint32 transaction fee limit");
+      }
+    } else {
+      this.checkSigners(source, signer!);
+      if (resourceFee + 2n * BigInt(this.baseFee) > limit) {
+        throw new AquariusError("Required fee exceeds feeBump.maxFee");
+      }
+    }
+    return {
+      data: new SorobanDataBuilder(data).setResourceFee(limit === undefined ? resourceFee : 0n),
+      deferredFee: limit === undefined ? 0n : resourceFee,
+      limit,
+    };
   }
 
   /** @internal Assemble fixed operations with configured resource headroom. */
@@ -375,6 +457,7 @@ export class SubmitEngine {
     tx: Transaction,
     fixedOperation: xdr.Operation,
     simulation: rpc.Api.SimulateTransactionSuccessResponse,
+    signer?: Signer,
   ): Promise<Transaction> {
     const operationXdr = fixedOperation.toXDR();
     const operation = () => xdr.Operation.fromXDR(operationXdr);
@@ -386,21 +469,29 @@ export class SubmitEngine {
       throw new AquariusError("Only contract invocations can be prepared");
     }
     const auth = body.invokeHostFunctionOp.auth;
+    const fees = this.assemblyFees(
+      tx.source, simulation.transactionData.build(), simulation.minResourceFee, signer,
+    );
     let assembled = rpc.assembleTransaction(tx, {
       ...simulation,
+      transactionData: fees.data,
       result: { ...simulation.result!, auth },
     }).clearOperations().addOperation(operation()).build();
     // Instructions first: their compute fee is part of the resource fee that
     // the fee headroom then scales.
     if (this.instructionHeadroom !== 0) {
+      const budget = fees.limit === undefined ? UINT32_MAX : fees.limit - BigInt(this.baseFee);
       assembled = withInstructionHeadroom(
         assembled,
         this.instructionHeadroom,
         await this.networkCompute(),
         this.passphrase,
+        budget - fees.deferredFee,
       );
     }
-    return withResourceFeeHeadroom(assembled, this.resourceFeeHeadroom, this.passphrase);
+    return withResourceFeeHeadroom(
+      assembled, this.resourceFeeHeadroom, this.passphrase, fees.deferredFee, fees.limit,
+    );
   }
 
   private async restore(
@@ -408,31 +499,31 @@ export class SubmitEngine {
     simulation: rpc.Api.SimulateTransactionRestoreResponse,
     signer: Signer,
   ): Promise<void> {
-    const restoreTx = await this.buildRestoreTransaction(source, simulation);
-    const signed = await signTransaction(signer, restoreTx, this.passphrase);
-    await this.submit(signed);
+    const restoreTx = await this.buildRestoreTransaction(source, simulation, signer);
+    await this.signAndSubmit(restoreTx, signer);
   }
 
   private async buildRestoreTransaction(
     source: string,
     simulation: rpc.Api.SimulateTransactionRestoreResponse,
+    signer?: Signer,
   ): Promise<Transaction> {
     const account = await this.server.getAccount(source);
-    // The builder adds the Soroban resource fee to the inclusion fee.
-    const sorobanData = new SorobanDataBuilder(simulation.restorePreamble.transactionData.build())
-      .setResourceFee(simulation.restorePreamble.minResourceFee)
-      .build();
+    const preamble = simulation.restorePreamble;
+    const fees = this.assemblyFees(source, preamble.transactionData.build(), preamble.minResourceFee, signer);
     return withResourceFeeHeadroom(
       new TransactionBuilder(account, {
         fee: this.baseFee,
         networkPassphrase: this.passphrase,
       })
-        .setSorobanData(sorobanData)
+        .setSorobanData(fees.data.build())
         .addOperation(Operation.restoreFootprint({}))
         .setTimeout(TimeoutInfinite)
         .build(),
       this.resourceFeeHeadroom,
       this.passphrase,
+      fees.deferredFee,
+      fees.limit,
     );
   }
 
@@ -458,33 +549,76 @@ export class SubmitEngine {
     return retval;
   }
 
+  /** @internal Maximum bid shown to the caller before a prepared fill. */
+  maximumFee(tx: Transaction): bigint {
+    return this.feeBump
+      ? feeBumpBid(tx, this.baseFee, this.feeBump.maxFee)
+      : BigInt(tx.fee);
+  }
+
+  /** @internal Verify both wallet identities, including between signature prompts. */
+  checkSigners(source: string, signer: Signer): void {
+    if (feeSignerAccount(signer) !== source ||
+        (this.feeBump?.feeSource && feeSignerAccount(this.feeBump.feeSource) !== this.feeSourceAccount)) {
+      throw new AquariusError("The signing account or fee source changed");
+    }
+  }
+
   /** @internal Resubmit an already reviewed signed transaction without changing its hash. */
-  submitSignedTransaction(tx: Transaction): Promise<ConfirmedTx> {
+  submitSignedTransaction(tx: Transaction | FeeBumpTransaction): Promise<ConfirmedTx> {
     return this.submit(tx);
+  }
+
+  /** @internal The optional order check runs before asking a sponsor to pay. */
+  async signForSubmission(
+    tx: Transaction, signer: Signer, checkInner?: (signed: Transaction) => Promise<void>,
+  ): Promise<Transaction | FeeBumpTransaction> {
+    if (!this.feeBump) {
+      const signed = await signTransaction(signer, tx, this.passphrase);
+      await checkInner?.(signed);
+      return signed;
+    }
+    this.checkSigners(tx.source, signer);
+    this.maximumFee(tx);
+    if (tx.networkPassphrase !== this.passphrase || tx.signatures.length) {
+      throw new AquariusError("Fee bump submission requires an unsigned transaction on the configured network");
+    }
+    const inner = await signChecked(signer, new Transaction(tx.toXDR(), this.passphrase), this.passphrase);
+    await checkInner?.(inner);
+    this.checkSigners(tx.source, signer);
+    const outer = buildFeeBump(
+      inner, this.feeSourceAccount ?? tx.source, this.baseFee, this.feeBump.maxFee,
+    );
+    const signed = await signChecked(this.feeBump.feeSource ?? signer, outer, this.passphrase);
+    this.checkSigners(tx.source, signer);
+    return signed;
   }
 
   /**
    * Sign, submit with congestion retries, and wait for confirmation.
    *
-   * A txBadSeq rejection never touched the chain, so it is safe to retry: the
-   * transaction is re-signed with a freshly loaded sequence number and
-   * resubmitted — same operations, same guards.
+   * A definite txBadSeq rejection may be retried with a fresh sequence
+   * and new signatures. An ambiguous outcome retains its original hash.
    */
   async signAndSubmit(tx: Transaction, signer: Signer): Promise<ConfirmedTx> {
-    let signed = await signTransaction(signer, tx, this.passphrase);
+    let signed = await this.signForSubmission(tx, signer);
     for (const delay of SubmitEngine._badSeqDelaysMs) {
       try {
         return await this.submit(signed);
       } catch (error) {
         if (!(error instanceof BadSeqRejection)) throw error;
         await sleep(delay);
-        signed = await this.resignWithFreshSequence(signed, signer);
+        const inner = signed instanceof FeeBumpTransaction ? signed.innerTransaction : signed;
+        signed = await this.resignWithFreshSequence(inner, signer);
       }
     }
     return this.submit(signed);
   }
 
-  private async resignWithFreshSequence(signed: Transaction, signer: Signer): Promise<Transaction> {
+  private async resignWithFreshSequence(
+    signed: Transaction,
+    signer: Signer,
+  ): Promise<Transaction | FeeBumpTransaction> {
     const account = await this.server.getAccount(signed.source);
     const envelope = signed.toEnvelope();
     if (envelope.type !== "envelopeTypeTx") {
@@ -497,16 +631,29 @@ export class SubmitEngine {
       }),
       signatures: [],
     }));
-    return signTransaction(signer, new Transaction(updated, this.passphrase), this.passphrase);
+    return this.signForSubmission(new Transaction(updated, this.passphrase), signer);
   }
 
-  private async submit(signed: Transaction): Promise<ConfirmedTx> {
+  private async submit(signed: Transaction | FeeBumpTransaction): Promise<ConfirmedTx> {
     for (let attempt = 0; ; attempt++) {
       try {
         return await this.sendAndPoll(signed);
       } catch (error) {
+        // A timeout can hide a successful submission. Never change the
+        // sequence and sign a second payment after an uncertain attempt.
+        if (attempt > 0 && error instanceof BadSeqRejection) {
+          throw new TxTimeoutError("Check the original transaction before retrying", error.txHash);
+        }
         const delay = RETRY_DELAYS_MS[attempt];
         if (!delay || !(error instanceof TxTimeoutError)) {
+          if (signed instanceof FeeBumpTransaction && !(error instanceof AquariusError)) {
+            const unknown = new AquariusError(
+              "Fee bump outcome is unknown. Check the transaction hash before retrying.",
+              Buffer.from(signed.hash()).toString("hex"),
+            );
+            unknown.cause = error;
+            throw unknown;
+          }
           throw error;
         }
         await sleep(delay);
@@ -514,22 +661,51 @@ export class SubmitEngine {
     }
   }
 
-  private async sendAndPoll(signed: Transaction): Promise<ConfirmedTx> {
+  private async sendAndPoll(signed: Transaction | FeeBumpTransaction): Promise<ConfirmedTx> {
     const response = await this.server.sendTransaction(signed);
+    const hash = signed instanceof FeeBumpTransaction
+      ? Buffer.from(signed.hash()).toString("hex")
+      : response.hash;
+    if (hash !== response.hash) {
+      throw new AquariusError("RPC returned a different fee bump transaction hash", hash);
+    }
 
     switch (response.status) {
       case "TRY_AGAIN_LATER":
-        throw new TxTimeoutError("The network is congested — submission deferred", response.hash);
+        throw new TxTimeoutError("The network is congested — submission deferred", hash);
       case "DUPLICATE":
       case "PENDING":
-        return this.poll(response.hash);
+        return this.poll(hash);
       default: {
-        const name = response.errorResult?.result.type ?? "unknown";
-        const message = `Transaction rejected on submission: ${name}`;
-        if (name.toUpperCase().includes("BADSEQ")) {
-          throw new BadSeqRejection(message, response.hash);
+        const result = response.errorResult?.result;
+        let name: string = result?.type ?? "unknown";
+        if (result?.type === "txFeeBumpInnerFailed") {
+          const pair = result.innerResultPair;
+          if (!(signed instanceof FeeBumpTransaction) || !pair.transactionHash ||
+              !Buffer.from(pair.transactionHash.toBytes()).equals(Buffer.from(signed.innerTransaction.hash()))) {
+            throw new AquariusError("RPC rejected a different inner transaction", hash);
+          }
+          name = pair.result.result.type;
         }
-        throw new AquariusError(message, response.hash);
+        const message = `Transaction rejected on submission: ${name}`;
+        if (name === "txBadSeq") {
+          throw new BadSeqRejection(message, hash);
+        }
+        throw new AquariusError(message, hash);
+      }
+    }
+  }
+
+  /** @internal RPC may echo the queried hash. Also check the returned envelope. */
+  checkConfirmation(result: rpc.Api.GetTransactionResponse, hash: string): void {
+    if (result.txHash !== undefined && result.txHash !== hash) {
+      throw new AquariusError("RPC returned a receipt for another transaction", hash);
+    }
+    if (this.feeBump && result.status !== rpc.Api.GetTransactionStatus.NOT_FOUND && result.envelopeXdr) {
+      const envelope = result.envelopeXdr;
+      if (envelope.type !== "envelopeTypeTxFeeBump" ||
+          Buffer.from(new FeeBumpTransaction(envelope, this.passphrase).hash()).toString("hex") !== hash) {
+        throw new AquariusError("RPC returned a different fee bump envelope", hash);
       }
     }
   }
@@ -541,6 +717,8 @@ export class SubmitEngine {
       attempts: POLL_ATTEMPTS,
       sleepStrategy: (iter: number) => Math.min(500 * Math.max(iter, 1), POLL_INTERVAL_MS),
     });
+
+    this.checkConfirmation(result, hash);
 
     // A failed transaction also applied in its ledger (sequence number, fee),
     // and what usually follows it is a retry that should simulate on the state

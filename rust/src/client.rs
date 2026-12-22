@@ -23,7 +23,7 @@ use crate::{
 };
 
 use std::{fmt, sync::atomic::AtomicU64};
-use stellar_xdr::{Operation, ScVal, TransactionEnvelope};
+use stellar_xdr::{Operation, ScVal};
 
 pub use pools::PoolMetadata;
 pub use registry::LimitOrderPage;
@@ -114,6 +114,7 @@ pub struct AquariusClient {
     last_ledger: std::sync::atomic::AtomicU32,
     compute: ComputeCache,
     headroom: Headroom,
+    pub(crate) fee_bump: Option<crate::FeeBump>,
     settlement: Option<(Contract, RouteFormat)>,
 }
 
@@ -171,6 +172,7 @@ impl AquariusClient {
             last_ledger: Default::default(),
             compute: ComputeCache::default(),
             headroom: Headroom::default(),
+            fee_bump: None,
             settlement: None,
         }
     }
@@ -187,6 +189,7 @@ impl AquariusClient {
 
     pub(crate) fn rpc(&self) -> Rpc<'_> {
         Rpc {
+            network: self.network,
             transport: self.transport.as_ref(),
             url: &self.endpoints.rpc,
             next_id: &self.next_id,
@@ -199,6 +202,7 @@ impl AquariusClient {
             compute: &self.compute,
             network: self.network,
             headroom: self.headroom,
+            fee_bump: self.fee_bump.as_ref(),
         }
     }
 
@@ -362,20 +366,12 @@ impl AquariusClient {
     }
 
     /// Send an externally signed envelope once. Only signatures may have changed.
-    /// Stellar validates the signatures. A pending submission still needs a status check.
+    /// With fee bumps enabled, pass the signed outer envelope. Stellar validates
+    /// the signatures. A pending submission still needs a status check.
     /// If the transport loses the reply, check the hash in [Error::UnknownSubmission]
     /// before deciding whether to resend the envelope.
     pub fn submit<T>(&self, prepared: &Prepared<T>, signed_xdr: &str) -> Result<Submission, Error> {
-        if self.network != prepared.network() {
-            return Err(Error::Invalid("transaction belongs to another network"));
-        }
-        let Some(TransactionEnvelope::Tx(envelope)) = scval::from_base64(signed_xdr) else {
-            return Err(Error::Invalid("expected a signed transaction envelope"));
-        };
-        if envelope.signatures.is_empty() || &envelope.tx != prepared.transaction() {
-            return Err(Error::Invalid("transaction changed or signatures missing"));
-        }
-        let hash = prepared.hash();
+        let hash = self.submission_hash(prepared, signed_xdr)?;
         self.rpc()
             .send(signed_xdr, hash)
             .map_err(|error| match error {

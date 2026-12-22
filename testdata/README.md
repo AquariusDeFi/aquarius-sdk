@@ -6,6 +6,7 @@ transaction-meta layouts.
 
 | File | What it pins | Recorded |
 | --- | --- | --- |
+| `fee-bump.json` | Synthetic signed v1 transactions, unsigned fee-bump envelopes and network-specific hashes from the Python Stellar SDK. Includes multiple signatures, self-payment and sponsored Soroban fees above uint32. | Offline |
 | `protocol_30.json` | Synthetic old/new SCAddress, W addresses, CAP-88 ledger headers, signed auth/envelopes, meta v3/v4 and RPC v30 event wire data; generated in pinned Python, cross-decoded in JavaScript | 2026-10-23, offline |
 | `find_path_testnet_xlm_aqua.json` | `/find-path/` response shape (success case, 3-hop route) | 2026-07-13, testnet API |
 | `simulation_error_after_handled_probe.json` | Synthetic simulation #2006 after a handled missing-trustline probe, used by the submission regression tests | Offline |
