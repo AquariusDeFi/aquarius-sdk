@@ -1,11 +1,13 @@
 #![doc = include_str!("../README.md")]
 
 pub mod address;
+mod allowance;
 mod client;
 pub mod encode;
 pub mod network;
 pub mod order;
 pub mod path;
+pub mod prepare;
 pub mod quote;
 pub mod route;
 pub mod rpc;
@@ -15,7 +17,8 @@ pub mod transport;
 pub mod tx;
 
 pub use address::{Asset, Contract, XLM};
-pub use client::Error;
+pub use client::api::ApiClient;
+pub use client::{AquariusClient, Error, Quote};
 pub use network::{Endpoints, Network};
 pub use order::{
     FillReceipt as LimitOrderFillReceipt, LimitOrder, LimitOrderRecord, OrderStatus, PlacementMode,
@@ -25,6 +28,7 @@ pub use path::{
     Amount, PathError, get_swap_split_result, parse_split as normalize_swap_split_plan,
     sell_amount_to_raw,
 };
+pub use prepare::{Headroom, Prepared, PreparedFill, PreparedSwap};
 pub use quote::{Hop, Plan, PlanPart};
 pub use route::{FillRoute, RouteFormat, fill_parameters, route_scval_from_swap_chain};
 pub use stellar_xdr as xdr;

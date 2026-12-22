@@ -176,6 +176,12 @@ impl Network {
             Self::Testnet => "GAHPYWLK6YRN7CVYZOO4H3VDRZ7PVF5UJGLZCSPAEIKJE2XSWF5LAGER",
         }
     }
+    pub(crate) fn read_source(self) -> [u8; 32] {
+        stellar_strkey::ed25519::PublicKey::from_string(self.reward_issuer())
+            .expect("valid read source")
+            .0
+    }
+
     pub fn endpoints(self) -> Endpoints {
         let (api, rpc) = match self {
             Self::Mainnet => (
