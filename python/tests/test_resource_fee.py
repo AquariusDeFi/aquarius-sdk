@@ -5,13 +5,16 @@ from types import SimpleNamespace
 import pytest
 from stellar_sdk import (
     Account,
+    FeeBumpTransactionEnvelope,
     Keypair,
     Network,
     SorobanDataBuilder,
     SorobanServer,
     StrKey,
+    TransactionBuilder,
     TransactionEnvelope,
     scval,
+    xdr,
 )
 from stellar_sdk.soroban_rpc import (
     GetTransactionStatus,
@@ -28,7 +31,7 @@ from stellar_sdk.xdr import (
     Uint32,
 )
 
-from aquarius import AquariusClient, AquariusError
+from aquarius import AquariusClient, AquariusError, FeeBump, TxTimeoutError, UserRejectedError
 from aquarius.submit import SubmitEngine, with_resource_fee_headroom
 
 PASSPHRASE = Network.TESTNET_NETWORK_PASSPHRASE
@@ -119,11 +122,13 @@ class FakeServer:
 
     def send_transaction(self, envelope):
         self.submitted.append(envelope)
-        return SimpleNamespace(status=SendTransactionStatus.PENDING, hash="restored")
+        return SimpleNamespace(status=SendTransactionStatus.PENDING, hash=envelope.hash_hex())
 
     def poll_transaction(self, tx_hash, max_attempts, sleep_strategy):
+        self.polled = tx_hash
         return SimpleNamespace(
-            status=GetTransactionStatus.SUCCESS, result_meta_xdr=None, ledger=None
+            status=GetTransactionStatus.SUCCESS, transaction_hash=tx_hash,
+            envelope_xdr=self.submitted[-1].to_xdr(), result_meta_xdr=None, ledger=None
         )
 
 
@@ -216,6 +221,395 @@ def test_headroom_is_capped_so_the_total_fee_fits_in_uint32():
     assert raised.transaction.fee == 4_294_967_295
     assert resource_fee_of(raised) == 4_294_967_295 - BASE_FEE
     raised.to_xdr()  # still encodes
+
+
+def test_minimum_fee_at_the_limit_still_encodes():
+    fee = 4_294_967_295 - BASE_FEE
+    result = {**simulated_with(INSTRUCTIONS, fee), "minResourceFee": fee}
+    tx, _ = prepare_with(simulations=(result,))
+    assert tx.transaction.fee == 4_294_967_295
+    assert resource_fee_of(tx) == fee
+    tx.to_xdr()
+
+
+LARGE_FEE = 6_000_000_000
+BUMP_LIMIT = 10_000_000_000
+
+
+def oversized(fee=LARGE_FEE):
+    return {**simulated_with(INSTRUCTIONS, fee), "minResourceFee": fee}
+
+
+def bump_engine(server, limit=BUMP_LIMIT, *, fee_source=None, passphrase=PASSPHRASE, **kwargs):
+    return SubmitEngine(
+        server, passphrase, base_fee=BASE_FEE,
+        fee_bump=FeeBump(max_fee=limit, fee_source=fee_source), **kwargs,
+    )
+
+
+def test_fee_bump_preserves_resources_and_authorization_and_signs_both_envelopes():
+    server = FakeServer([oversized()])
+    engine = bump_engine(server)
+    tx = engine.prepare(KEYPAIR.public_key, invoke, KEYPAIR)
+    expected_ops = engine._operation_xdr(tx)
+    assert tx.transaction.fee == 0
+    expected = LARGE_FEE + compute_fee(instructions_of(tx)) - compute_fee(INSTRUCTIONS)
+    assert resource_fee_of(tx) == expected + math.ceil(expected * 0.5)
+    engine.sign_and_submit(tx, KEYPAIR)
+    outer, = server.submitted
+    assert isinstance(outer, FeeBumpTransactionEnvelope)
+    outer = FeeBumpTransactionEnvelope.from_xdr(outer.to_xdr(), PASSPHRASE)
+    inner = outer.transaction.inner_transaction_envelope
+    assert inner.transaction.fee == 0
+    assert outer.transaction.fee == resource_fee_of(tx) + 2 * BASE_FEE
+    assert outer.transaction.fee_source.account_id == KEYPAIR.public_key
+    assert engine._operation_xdr(inner) == expected_ops
+    assert inner.hash() == tx.hash()
+    for envelope in (outer, inner):
+        KEYPAIR.verify(envelope.hash(), envelope.signatures[0].signature)
+
+
+def test_fee_bump_budget_clamps_only_optional_headroom():
+    fee = 4_000_000_000
+    engine = bump_engine(FakeServer([oversized(fee)]), 5_000_000_000)
+    tx = engine.prepare(KEYPAIR.public_key, invoke, KEYPAIR)
+    assert tx.transaction.fee == 0
+    assert resource_fee_of(tx) == 5_000_000_000 - 2 * BASE_FEE
+    server = FakeServer([oversized()])
+    engine = bump_engine(server, LARGE_FEE + 2 * BASE_FEE - 1)
+    with pytest.raises(AquariusError, match="max_fee"):
+        engine.prepare(KEYPAIR.public_key, invoke, KEYPAIR)
+    assert not server.submitted
+
+
+def test_sponsorship_never_falls_back_to_an_ordinary_fee():
+    server = FakeServer([oversized(4_294_967_295 - BASE_FEE)])
+    engine = bump_engine(server, 4_294_967_296)
+    with pytest.raises(AquariusError, match="max_fee"):
+        engine.prepare(KEYPAIR.public_key, invoke, KEYPAIR)
+    assert not server.submitted
+
+
+def test_fee_bump_exact_budget_disables_optional_instruction_and_fee_headroom():
+    server = FakeServer([simulated_with(INSTRUCTIONS)])
+    engine = bump_engine(server, RESOURCE_FEE + 2 * BASE_FEE)
+    tx = engine.prepare(KEYPAIR.public_key, invoke, KEYPAIR)
+    assert tx.transaction.fee == 0
+    assert instructions_of(tx) == INSTRUCTIONS
+    assert resource_fee_of(tx) == RESOURCE_FEE
+    assert engine.submission_fee(tx) == RESOURCE_FEE + 2 * BASE_FEE
+
+
+def test_unsigned_builds_stay_ordinary_and_cannot_pay_for_a_restore():
+    server = FakeServer([SUCCESS, oversized(), restore_needed(LARGE_FEE)])
+    engine = bump_engine(server)
+    assert engine.prepare(KEYPAIR.public_key, invoke).transaction.fee > 0
+    with pytest.raises(AquariusError, match="required transaction fee"):
+        engine.prepare(KEYPAIR.public_key, invoke)
+    with pytest.raises(AquariusError, match="archived"):
+        engine.prepare(KEYPAIR.public_key, invoke)
+    assert not server.submitted
+
+
+@pytest.mark.parametrize("fee_bump", [None, FeeBump(BUMP_LIMIT)])
+def test_read_and_unsigned_quote_do_not_submit_archive_restores(fee_bump):
+    client = AquariusClient(network="testnet", signer=KEYPAIR, fee_bump=fee_bump)
+    server = FakeServer([restore_needed(123), restore_needed(123)])
+    client.engine.server = server
+    assert client._read_contract(CONTRACT, "balance", []) == scval.to_void()
+    client._swap_append = lambda quote: invoke
+    with pytest.raises(AquariusError, match="archived"):
+        client._build_unsigned(None)
+    assert not server.submitted
+
+
+@pytest.mark.parametrize("fee_bump", [None, FeeBump(BUMP_LIMIT)])
+@pytest.mark.parametrize("minimum,data", [(1, 200), (200, 1), (-1, 200), (200, -1)])
+def test_resource_budget_uses_higher_simulation_value_and_rejects_negatives(
+    fee_bump, minimum, data,
+):
+    simulation = {**simulated_with(0, data), "minResourceFee": minimum}
+    server = FakeServer([simulation])
+    engine = SubmitEngine(server, PASSPHRASE, BASE_FEE, fee_bump=fee_bump, resource_fee_headroom=0)
+    if min(minimum, data) < 0:
+        with pytest.raises(AquariusError, match="Negative"):
+            engine.prepare(KEYPAIR.public_key, invoke, KEYPAIR)
+    else:
+        tx = engine.prepare(KEYPAIR.public_key, invoke, KEYPAIR)
+        assert resource_fee_of(tx) == max(minimum, data)
+        assert engine.submission_fee(tx) == max(minimum, data) + (2 if fee_bump else 1) * BASE_FEE
+    assert not server.submitted
+
+
+def test_fee_bump_checks_network_and_account_before_either_signature():
+    server = FakeServer([oversized()])
+    engine = bump_engine(server)
+    inner = engine.prepare(KEYPAIR.public_key, invoke, KEYPAIR)
+    with pytest.raises(AquariusError, match="account"):
+        engine.sign_and_submit(inner, Keypair.random())
+    with pytest.raises(AquariusError, match="network"):
+        bump_engine(server, passphrase=Network.PUBLIC_NETWORK_PASSPHRASE).sign_and_submit(inner, KEYPAIR)
+    assert not inner.signatures and not server.submitted
+
+
+def test_fee_bump_validates_options_and_signing_capability():
+    for signer in (object(), KEYPAIR.public_key, Keypair.from_public_key(KEYPAIR.public_key)):
+        with pytest.raises(AquariusError, match="Keypair"):
+            AquariusClient(network="testnet", signer=signer, fee_bump=FeeBump(BUMP_LIMIT))
+        with pytest.raises(AquariusError, match="Keypair"):
+            FeeBump(BUMP_LIMIT, signer)
+    for limit in (True, 0, -1, float(BUMP_LIMIT), (1 << 50) + 1):
+        with pytest.raises(AquariusError, match="max_fee"):
+            bump_engine(FakeServer([]), limit)
+    for base_fee in (True, 99, 2**32, 100.5):
+        with pytest.raises(AquariusError, match="base_fee"):
+            AquariusClient(base_fee=base_fee, fee_bump=FeeBump(BUMP_LIMIT))
+    with pytest.raises(AquariusError, match="FeeBump"):
+        AquariusClient(fee_bump=BUMP_LIMIT)
+    assert AquariusClient(fee_bump=FeeBump(1 << 50)).engine.fee_bump.max_fee == 1 << 50
+    assert AquariusClient().engine.fee_bump is None
+
+
+def test_restore_and_invocation_are_sponsored_and_capped_per_envelope():
+    server = FakeServer([restore_needed(LARGE_FEE), SUCCESS])
+    sponsor = Keypair.random()
+    engine = bump_engine(server, LARGE_FEE + 2 * BASE_FEE, fee_source=sponsor, resource_fee_headroom=0)
+    tx = engine.prepare(KEYPAIR.public_key, invoke, KEYPAIR)
+    engine.sign_and_submit(tx, KEYPAIR)
+    restore, invocation = server.submitted
+    assert restore.transaction.fee == LARGE_FEE + 2 * BASE_FEE
+    assert invocation.transaction.fee == RESOURCE_FEE + 2 * BASE_FEE
+    for outer in server.submitted:
+        inner = outer.transaction.inner_transaction_envelope
+        assert inner.transaction.fee == 0
+        assert outer.transaction.fee_source.account_id == sponsor.public_key
+        sponsor.verify(outer.hash(), outer.signatures[0].signature)
+        KEYPAIR.verify(inner.hash(), inner.signatures[0].signature)
+
+
+class Wallet:
+    def __init__(self, keypair, passphrase=PASSPHRASE):
+        self.keypair = keypair
+        self.public_key = keypair.public_key
+        self.passphrase = passphrase
+        self.calls = []
+        self.edit = lambda tx: None
+
+    def sign(self, wire):
+        self.calls.append(wire)
+        tx = TransactionBuilder.from_xdr(wire, self.passphrase)
+        self.edit(tx)
+        tx.sign(self.keypair)
+        return tx.to_xdr()
+
+
+@pytest.mark.parametrize("network", ["testnet", "mainnet"])
+@pytest.mark.parametrize("sponsored", [True, False])
+def test_wallet_sponsorship_for_a_small_fee_on_both_networks(network, sponsored):
+    phrase = Network.PUBLIC_NETWORK_PASSPHRASE if network == "mainnet" else PASSPHRASE
+    source = Wallet(KEYPAIR, phrase)
+    payer = Wallet(Keypair.random(), phrase) if sponsored else source
+    client = AquariusClient(
+        network=network, signer=source,
+        fee_bump=FeeBump(1_000_000, payer if sponsored else None),
+    )
+    server = FakeServer([SUCCESS])
+    client.engine.server = server
+    tx = client.engine.prepare(source.public_key, invoke, source)
+    receipt = client.engine.sign_and_submit(tx, source)
+    outer, = server.submitted
+    inner = outer.transaction.inner_transaction_envelope
+    assert outer.transaction.fee_source.account_id == payer.public_key
+    assert outer.network_passphrase == inner.network_passphrase == phrase
+    assert inner.transaction.source.account_id == source.public_key
+    assert inner.transaction.fee == 0
+    assert not tx.signatures
+    assert inner.hash() == tx.hash()
+    assert receipt.tx_hash == server.polled == outer.hash_hex()
+    assert receipt.tx_hash != tx.hash_hex()
+    assert len(source.calls) == (1 if sponsored else 2)
+    payer.keypair.verify(outer.hash(), outer.signatures[0].signature)
+    source.keypair.verify(inner.hash(), inner.signatures[0].signature)
+
+
+def test_sponsorship_covers_classic_operation_and_rejects_over_budget_before_signing():
+    source, payer = Wallet(KEYPAIR), Wallet(Keypair.random())
+    server = FakeServer([])
+    engine = bump_engine(server, 2 * BASE_FEE, fee_source=payer)
+    tx = engine.build_transaction(source.public_key, lambda b: b.append_manage_data_op("key", "value"))
+    with pytest.raises(AquariusError, match="max_fee"):
+        bump_engine(server, 2 * BASE_FEE - 1, fee_source=payer).sign_and_submit(tx, source)
+    assert not source.calls and not payer.calls and not server.submitted
+    engine.sign_and_submit(tx, source)
+    outer, = server.submitted
+    assert outer.transaction.fee == 2 * BASE_FEE
+    assert outer.transaction.inner_transaction_envelope.hash() == tx.hash()
+
+
+@pytest.mark.parametrize("change", ["inner", "outer", "inner_signature", "account",
+                                     "empty", "wrong_type", "rejection"])
+def test_wallet_must_return_the_same_transaction_with_signatures(change):
+    server = FakeServer([SUCCESS])
+    source, payer = Wallet(KEYPAIR), Wallet(Keypair.random())
+    engine = bump_engine(server, fee_source=payer)
+    tx = engine.prepare(source.public_key, invoke, source)
+    if change == "inner":
+        source.edit = lambda tx: setattr(tx.transaction, "sequence", 99)
+    elif change == "outer":
+        payer.edit = lambda outer: setattr(outer.transaction, "fee", 1)
+    elif change == "inner_signature":
+        payer.edit = lambda outer: outer.transaction.inner_transaction_envelope.signatures.clear()
+    elif change == "account":
+        source.edit = lambda tx: setattr(payer, "public_key", KEYPAIR.public_key)
+    elif change == "empty":
+        payer.sign = lambda wire: wire
+    elif change == "wrong_type":
+        payer.sign = lambda wire: tx.to_xdr()
+    elif change == "rejection":
+        def decline(tx):
+            raise RuntimeError("cancelled_by_user")
+        payer.edit = decline
+
+    with pytest.raises(UserRejectedError if change == "rejection" else AquariusError):
+        engine.sign_and_submit(tx, source)
+    if change in ("inner", "account"):
+        assert not payer.calls
+    assert not server.submitted and not tx.signatures
+
+
+@pytest.mark.parametrize("outcome", ["lost", "timeout", "wrong_hash", "wrong_confirmation", "wrong_outer"])
+def test_ambiguous_submission_keeps_the_outer_hash_and_never_resigns(outcome, monkeypatch):
+    monkeypatch.setattr("aquarius.submit._RETRY_DELAYS_S", ())
+    server = FakeServer([SUCCESS])
+    source = Wallet(KEYPAIR)
+    engine = bump_engine(server)
+    tx = engine.prepare(source.public_key, invoke, source)
+    send = server.send_transaction
+
+    def submit(outer):
+        response = send(outer)
+        if outcome == "lost":
+            raise RuntimeError("RPC connection lost")
+        if outcome == "wrong_hash":
+            response.hash = tx.hash_hex()
+        return response
+
+    server.send_transaction = submit
+    if outcome == "timeout":
+        server.poll_transaction = lambda *a, **k: SimpleNamespace(status=GetTransactionStatus.NOT_FOUND)
+    if outcome == "wrong_outer":
+        def wrong_outer(tx_hash, **kwargs):
+            other = FeeBumpTransactionEnvelope.from_xdr(server.submitted[-1].to_xdr(), PASSPHRASE)
+            other.transaction.fee += 1
+            return SimpleNamespace(status=GetTransactionStatus.SUCCESS, transaction_hash=tx_hash,
+                                   envelope_xdr=other.to_xdr())
+        server.poll_transaction = wrong_outer
+    if outcome == "wrong_confirmation":
+        server.poll_transaction = lambda *a, **k: SimpleNamespace(
+            status=GetTransactionStatus.SUCCESS, transaction_hash=tx.hash_hex(),
+        )
+    with pytest.raises(TxTimeoutError if outcome == "timeout" else AquariusError) as error:
+        engine.sign_and_submit(tx, source)
+    outer, = server.submitted
+    assert error.value.tx_hash == outer.hash_hex()
+    assert len(source.calls) == 2
+
+
+@pytest.mark.parametrize("matching_inner", [True, False])
+def test_fee_bump_rebuilds_both_signatures_on_inner_bad_sequence(matching_inner):
+    server = FakeServer([oversized()])
+    engine = bump_engine(server)
+    engine._bad_seq_delays_s = (0,)
+    tx = engine.prepare(KEYPAIR.public_key, invoke, KEYPAIR)
+    server.load_account = lambda account_id: Account(account_id, 125)
+    bad_seq = xdr.TransactionResult(
+        xdr.Int64(0), xdr.TransactionResultResult(
+            xdr.TransactionResultCode.txFEE_BUMP_INNER_FAILED,
+            inner_result_pair=xdr.InnerTransactionResultPair(
+                xdr.Hash(tx.hash() if matching_inner else bytes(32)), xdr.InnerTransactionResult(
+                    xdr.Int64(0), xdr.InnerTransactionResultResult(
+                        xdr.TransactionResultCode.txBAD_SEQ
+                    ), xdr.InnerTransactionResultExt(0),
+                ),
+            ),
+        ), xdr.TransactionResultExt(0),
+    )
+    attempts = []
+
+    def send(outer):
+        server.submitted.append(outer)
+        attempts.append(outer.to_xdr())
+        if len(attempts) == 1:
+            return SimpleNamespace(status=SendTransactionStatus.ERROR,
+                                   error_result_xdr=bad_seq.to_xdr(), hash=outer.hash_hex())
+        return SimpleNamespace(status=SendTransactionStatus.PENDING, hash=outer.hash_hex())
+
+    server.send_transaction = send
+    if not matching_inner:
+        with pytest.raises(AquariusError, match="txFEE_BUMP_INNER_FAILED") as error:
+            engine.sign_and_submit(tx, KEYPAIR)
+        assert len(attempts) == 1
+        assert error.value.tx_hash == FeeBumpTransactionEnvelope.from_xdr(attempts[0], PASSPHRASE).hash_hex()
+        return
+    receipt = engine.sign_and_submit(tx, KEYPAIR)
+    assert len(attempts) == 2
+    for wire, seq in zip(attempts, (101, 126)):
+        outer = FeeBumpTransactionEnvelope.from_xdr(wire, PASSPHRASE)
+        inner = outer.transaction.inner_transaction_envelope
+        assert inner.transaction.sequence == seq
+        for envelope in (outer, inner):
+            KEYPAIR.verify(envelope.hash(), envelope.signatures[0].signature)
+    assert receipt.tx_hash == outer.hash_hex()
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_poll_timeout_reuses_signed_outer_and_never_rebuilds_after_bad_seq(reject, monkeypatch):
+    monkeypatch.setattr("aquarius.submit._RETRY_DELAYS_S", (0,))
+    server = FakeServer([SUCCESS])
+    source, payer = Wallet(KEYPAIR), Wallet(Keypair.random())
+    engine = bump_engine(server, fee_source=payer)
+    tx = engine.prepare(source.public_key, invoke, source)
+    send, poll = server.send_transaction, server.poll_transaction
+
+    def submit(outer):
+        response = send(outer)
+        if len(server.submitted) > 1 and reject:
+            response.status = SendTransactionStatus.ERROR
+            response.error_result_xdr = xdr.TransactionResult(
+                xdr.Int64(0), xdr.TransactionResultResult(xdr.TransactionResultCode.txBAD_SEQ),
+                xdr.TransactionResultExt(0),
+            ).to_xdr()
+        return response
+
+    def confirm(*args, **kwargs):
+        if len(server.submitted) == 1:
+            return SimpleNamespace(status=GetTransactionStatus.NOT_FOUND)
+        return poll(*args, **kwargs)
+
+    server.send_transaction, server.poll_transaction = submit, confirm
+    if reject:
+        with pytest.raises(TxTimeoutError) as error:
+            engine.sign_and_submit(tx, source)
+        outcome = error.value
+    else:
+        outcome = engine.sign_and_submit(tx, source)
+    original, repeated = server.submitted
+    assert original.to_xdr() == repeated.to_xdr()
+    assert len(source.calls) == len(payer.calls) == 1
+    assert outcome.tx_hash == original.hash_hex()
+
+
+@pytest.mark.parametrize("headroom", [0, 0.5])
+@pytest.mark.parametrize("restore", [False, True])
+def test_minimum_fee_over_the_limit_fails_before_submission(headroom, restore):
+    fee = 4_294_967_295 - BASE_FEE + 1
+    result = restore_needed(fee) if restore else {
+        **simulated_with(INSTRUCTIONS, fee), "minResourceFee": fee,
+    }
+    server = FakeServer([result, SUCCESS])
+    with pytest.raises(AquariusError, match="required transaction fee .* exceeds"):
+        prepare_with(headroom, server=server)
+    assert not server.submitted
 
 
 def test_default_instruction_headroom_raises_instructions_by_a_quarter():

@@ -56,7 +56,7 @@ class UserRejectedError(AquariusError):
 
 
 class TxTimeoutError(AquariusError):
-    """The transaction was not confirmed within the polling window. Safe to retry."""
+    """Confirmation is pending. Check the hash before creating a new transaction."""
 
 
 class NoTrustlineError(AquariusError):

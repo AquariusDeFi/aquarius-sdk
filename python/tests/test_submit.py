@@ -257,7 +257,10 @@ def test_prepare_enforces_and_preserves_auth_despite_rpc_auth(empty):
 
     assert server.simulations == [(AuthMode.ENFORCE, expected)]
     assert [entry.to_xdr() for entry in tx.transaction.operations[0].auth] == expected
-    assert tx.transaction.fee == 117  # resource assembly still runs
+    # The simulation's minimum of 17 exceeds its resourceFee of 0.
+    # It must stay in the resource budget, including 50% headroom.
+    assert tx.transaction.soroban_data.resource_fee.int64 == 26
+    assert tx.transaction.fee == 126
 
 
 def test_prepare_restores_then_enforces_the_same_auth(monkeypatch):

@@ -3,11 +3,12 @@ from __future__ import annotations
 import math
 import time
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 from stellar_sdk import (
     Account,
+    FeeBumpTransactionEnvelope,
     InvokeHostFunction,
     SorobanDataBuilder,
     SorobanServer,
@@ -35,7 +36,8 @@ from .errors import (
     classify_contract_error,
     error_from_diagnostics,
 )
-from .signer import sign_transaction, signer_public_key
+from .fee_bump import build_fee_bump, fee_bump_bid, validate_base_fee, validate_max_fee
+from .signer import sign_checked, sign_transaction, signer_public_key, signing_account
 
 # Congestion backoff between resubmissions of the same signed transaction.
 # Resubmitting is safe: the network dedupes by transaction hash. Starts fast —
@@ -45,6 +47,7 @@ _RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0, 8.0)
 
 class _BadSeqRejection(AquariusError):
     """txBAD_SEQ on submission — retried internally with a fresh sequence."""
+
 
 _POLL_ATTEMPTS = 30
 _POLL_INTERVAL_S = 2
@@ -80,6 +83,24 @@ _NETWORK_COMPUTE_TTL_S = 60 * 60
 
 
 @dataclass(frozen=True)
+class FeeBump:
+    """Wrap each direct submission with a bounded fee, in stroops.
+
+    The transaction signer pays by default. To sponsor fees, pass a separate
+    Keypair or XDR wallet as fee_source. Each restore has its own budget.
+    """
+
+    max_fee: int
+    fee_source: object | None = field(default=None, repr=False)
+    _account: str | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self):
+        validate_max_fee(self.max_fee)
+        if self.fee_source is not None:
+            object.__setattr__(self, "_account", signing_account(self.fee_source))
+
+
+@dataclass(frozen=True)
 class NetworkCompute:
     """The network's CONFIG_SETTING_CONTRACT_COMPUTE_V0 values used here."""
 
@@ -108,14 +129,22 @@ def with_resource_fee_headroom(tx: TransactionEnvelope, headroom: float) -> Tran
     """Raise the declared Soroban resource fee by ceil(resource_fee * headroom)
     and the total fee by the same amount, so the inclusion fee is unchanged.
 
-    The increase is capped so the total fee stays within uint32. Transactions
+    Cap the optional increase at the uint32 limit. Reject a required fee
+    that already exceeds the limit, even with zero headroom. Transactions
     without Soroban data are returned as is. Mutates and returns ``tx``.
     """
     soroban_data = tx.transaction.soroban_data
-    if headroom == 0 or soroban_data is None:
+    if soroban_data is None:
+        return tx
+    room = _UINT32_MAX - tx.transaction.fee
+    if room < 0:
+        raise AquariusError(
+            f"required transaction fee {tx.transaction.fee} stroops exceeds "
+            f"the maximum of {_UINT32_MAX} stroops"
+        )
+    if headroom == 0 or room == 0:
         return tx
     resource_fee = soroban_data.resource_fee.int64
-    room = _UINT32_MAX - tx.transaction.fee
     wanted = resource_fee * headroom
     extra = room if wanted >= room else math.ceil(wanted)
     soroban_data.resource_fee = Int64(resource_fee + extra)
@@ -124,7 +153,8 @@ def with_resource_fee_headroom(tx: TransactionEnvelope, headroom: float) -> Tran
 
 
 def with_instruction_headroom(
-    tx: TransactionEnvelope, headroom: float, compute: NetworkCompute
+    tx: TransactionEnvelope, headroom: float, compute: NetworkCompute,
+    *, fee_limit: int = _UINT32_MAX,
 ) -> TransactionEnvelope:
     """Raise the declared Soroban instructions by ceil(instructions * headroom),
     capped at the network's per-transaction limit, and raise the resource fee
@@ -132,7 +162,7 @@ def with_instruction_headroom(
     amount the network adds to the non-refundable fee for them.
 
     Returned as is when nothing can be added or the total fee would not fit in
-    uint32. Mutates and returns ``tx``.
+    the fee budget. Mutates and returns ``tx``.
     """
     soroban_data = tx.transaction.soroban_data
     if headroom == 0 or soroban_data is None:
@@ -147,7 +177,7 @@ def with_instruction_headroom(
         return -(-scaled // _INSTRUCTIONS_INCREMENT)
 
     extra_fee = compute_fee(declared) - compute_fee(simulated)
-    if tx.transaction.fee + extra_fee > _UINT32_MAX:
+    if tx.transaction.fee + extra_fee > fee_limit:
         return tx
     soroban_data.resources.instructions = Uint32(declared)
     soroban_data.resource_fee = Int64(soroban_data.resource_fee.int64 + extra_fee)
@@ -203,7 +233,13 @@ class SubmitEngine:
         timeout: int | None = None,
         resource_fee_headroom: float | None = None,
         instruction_headroom: float | None = None,
+        fee_bump: FeeBump | None = None,
     ):
+        if fee_bump is not None:
+            if not isinstance(fee_bump, FeeBump):
+                raise AquariusError("fee_bump must be a FeeBump configuration")
+            validate_base_fee(base_fee)
+        self.fee_bump = fee_bump
         self.server = server
         self.passphrase = passphrase
         self.base_fee = base_fee
@@ -315,8 +351,10 @@ class SubmitEngine:
     ) -> TransactionEnvelope:
         """Enforce client-built authorization and assemble transaction resources.
 
-        If simulation reports archived ledger entries, restore them first (one
-        extra signed transaction), then rebuild and simulate again.
+        For direct submissions, restore archived ledger entries first (one
+        extra signed transaction), then rebuild and simulate again. Without
+        a signer the ordinary unsigned transaction is returned or preparation
+        fails if a separate restore is necessary.
         """
         tx = self.build_transaction(source, append)
         fixed_operations = deepcopy(tx.transaction.operations)
@@ -350,9 +388,30 @@ class SubmitEngine:
         ):
             raise AquariusError("Simulation returned no result")
 
-        return self._assemble(tx, simulation, expected_operations)
+        return self._assemble(
+            tx, simulation, expected_operations,
+            fee_bump=self.fee_bump if signer is not None else None,
+        )
 
-    def _assemble(self, tx, simulation, expected_operations) -> TransactionEnvelope:
+    def _apply_fee_budget(
+        self, tx: TransactionEnvelope, fee_bump: FeeBump | None,
+    ) -> TransactionEnvelope:
+        data = tx.transaction.soroban_data
+        if fee_bump is None or data is None:
+            return with_resource_fee_headroom(tx, self.resource_fee_headroom)
+        # Protocol 23+ allows a zero-fee inner Soroban transaction. Its
+        # signed resource budget is paid through the outer 64-bit fee.
+        tx.transaction.fee = 0
+        room = fee_bump.max_fee - fee_bump_bid(tx, self.base_fee, fee_bump.max_fee)
+        fee = data.resource_fee.int64
+        wanted = fee * self.resource_fee_headroom
+        extra = room if wanted >= room else math.ceil(wanted)
+        data.resource_fee = Int64(fee + extra)
+        return tx
+
+    def _assemble(
+        self, tx, simulation, expected_operations, *, fee_bump: FeeBump | None = None,
+    ) -> TransactionEnvelope:
         """Fill only resources and apply configured headroom to a fixed call."""
         # stellar-sdk fills an empty op.auth from simulation.results[].auth.
         # Strip that input even for an explicitly empty client list: RPC auth
@@ -363,13 +422,24 @@ class SubmitEngine:
         prepared = self.server.prepare_transaction(tx, resources)
         if self._operation_xdr(prepared) != expected_operations:
             raise AquariusError("Transaction operation or authorization changed during preparation")
+        # Stellar assembly adds minResourceFee to the inclusion bid but takes
+        # the Soroban fee from transactionData. Keep both at the higher value.
+        data = prepared.transaction.soroban_data
+        if data is not None:
+            minimum = int(simulation.min_resource_fee)
+            if min(minimum, data.resource_fee.int64) < 0:
+                raise AquariusError("Negative Soroban resource fee")
+            required = max(minimum, data.resource_fee.int64)
+            prepared.transaction.fee += required - minimum
+            data.resource_fee = Int64(required)
         # Instructions first: their compute fee is part of the resource fee that
         # the fee headroom then scales.
         if self.instruction_headroom != 0:
             prepared = with_instruction_headroom(
-                prepared, self.instruction_headroom, self._network_compute()
+                prepared, self.instruction_headroom, self._network_compute(),
+                fee_limit=fee_bump.max_fee - self.base_fee if fee_bump else _UINT32_MAX,
             )
-        return with_resource_fee_headroom(prepared, self.resource_fee_headroom)
+        return self._apply_fee_budget(prepared, fee_bump)
 
     @staticmethod
     def _operation_xdr(tx: TransactionEnvelope) -> tuple[str, ...]:
@@ -379,21 +449,20 @@ class SubmitEngine:
     def _restore(self, source: str, preamble, signer) -> None:
         account = self.server.load_account(source)
         # The builder adds the Soroban resource fee to the inclusion fee.
-        soroban_data = (
-            SorobanDataBuilder.from_xdr(preamble.transaction_data)
-            .set_resource_fee(int(preamble.min_resource_fee))
-            .build()
-        )
-        restore_tx = with_resource_fee_headroom(
+        soroban_data = SorobanDataBuilder.from_xdr(preamble.transaction_data).build()
+        minimum = int(preamble.min_resource_fee)
+        if min(minimum, soroban_data.resource_fee.int64) < 0:
+            raise AquariusError("Negative Soroban resource fee")
+        soroban_data.resource_fee = Int64(max(minimum, soroban_data.resource_fee.int64))
+        restore_tx = self._apply_fee_budget(
             TransactionBuilder(account, network_passphrase=self.passphrase, base_fee=self.base_fee)
             .append_restore_footprint_op()
             .set_soroban_data(soroban_data)
             .add_time_bounds(0, 0)
             .build(),
-            self.resource_fee_headroom,
+            self.fee_bump,
         )
-        signed = sign_transaction(signer, restore_tx, self.passphrase)
-        self._submit(signed)
+        self.sign_and_submit(restore_tx, signer)
 
     def read(
         self,
@@ -401,18 +470,12 @@ class SubmitEngine:
         append: Callable[[TransactionBuilder], TransactionBuilder],
         signer=None,
     ) -> SCVal:
-        """Execute a read through simulation — nothing is signed or submitted.
+        """Return the simulation result without ever signing a restore.
 
-        If the entries are archived and a signer is available, restore them
-        first (one signed transaction), then simulate again.
+        The previously accepted signer argument is ignored.
         """
         tx = self._build(self._simulation_account(source), append)
         simulation = self.server.simulate_transaction(tx)
-
-        if simulation.restore_preamble is not None and signer is not None:
-            self._restore(source, simulation.restore_preamble, signer)
-            tx = self._build(self._simulation_account(source), append)
-            simulation = self.server.simulate_transaction(tx)
 
         if simulation.error is not None:
             raise classify_contract_error(
@@ -422,14 +485,40 @@ class SubmitEngine:
             raise AquariusError("Simulation returned no result")
         return SCVal.from_xdr(simulation.results[0].xdr)
 
+    def submission_fee(self, tx: TransactionEnvelope) -> int:
+        """Return the total bid that will be signed for this submission."""
+        if self.fee_bump is None:
+            return tx.transaction.fee
+        return fee_bump_bid(tx, self.base_fee, self.fee_bump.max_fee)
+
+    def _sign_for_submission(
+        self, tx: TransactionEnvelope, signer
+    ) -> TransactionEnvelope | FeeBumpTransactionEnvelope:
+        bump = self.fee_bump
+        if bump is None:
+            return sign_transaction(signer, tx, self.passphrase)
+        if tx.network_passphrase != self.passphrase or tx.signatures:
+            raise AquariusError("Expected an unsigned transaction on the configured network")
+        self.submission_fee(tx)  # Check the full bid before either wallet signs.
+        source = tx.transaction.source.account_id
+        payer = signer if bump.fee_source is None else bump.fee_source
+        fee_account = bump._account or source
+        if signing_account(payer) != fee_account:
+            raise AquariusError("Fee bump signer account changed before signing")
+        inner = sign_checked(signer, source, deepcopy(tx))
+        outer = build_fee_bump(inner, fee_account, self.base_fee, bump.max_fee)
+        signed = sign_checked(payer, fee_account, outer)
+        if signing_account(signer) != source:
+            raise AquariusError("Source account changed while signing the fee bump")
+        return signed
+
     def sign_and_submit(self, tx: TransactionEnvelope, signer) -> ConfirmedTx:
         """Sign, submit with congestion retries, and wait for confirmation.
 
-        A txBAD_SEQ rejection never touched the chain, so it is safe to retry:
-        the transaction is re-signed with a freshly loaded sequence number and
-        resubmitted — same operations, same guards.
+        A definite txBAD_SEQ rejection can be retried with a fresh sequence
+        and new signatures. An ambiguous outcome retains its original hash.
         """
-        signed = sign_transaction(signer, tx, self.passphrase)
+        signed = self._sign_for_submission(tx, signer)
         for delay in self._bad_seq_delays_s:
             try:
                 return self._submit(signed)
@@ -439,26 +528,47 @@ class SubmitEngine:
         return self._submit(signed)
 
     def _resign_with_fresh_sequence(
-        self, signed: TransactionEnvelope, signer
-    ) -> TransactionEnvelope:
+        self, signed: TransactionEnvelope | FeeBumpTransactionEnvelope, signer
+    ) -> TransactionEnvelope | FeeBumpTransactionEnvelope:
+        if isinstance(signed, FeeBumpTransactionEnvelope):
+            signed = deepcopy(signed.transaction.inner_transaction_envelope)
         source = self.server.load_account(signed.transaction.source.account_id)
         signed.transaction.sequence = source.sequence + 1
         signed.signatures = []
-        return sign_transaction(signer, signed, self.passphrase)
+        return self._sign_for_submission(signed, signer)
 
-    def _submit(self, signed: TransactionEnvelope) -> ConfirmedTx:
+    def _submit(self, signed: TransactionEnvelope | FeeBumpTransactionEnvelope) -> ConfirmedTx:
         attempt = 0
         while True:
             try:
                 return self._send_and_poll(signed)
+            except _BadSeqRejection as error:
+                # The first attempt may already have consumed this sequence.
+                # Re-signing now could run the same operation a second time.
+                if attempt:
+                    raise TxTimeoutError(
+                        "Check the original transaction before retrying", signed.hash_hex()
+                    ) from error
+                raise
             except TxTimeoutError:
                 if attempt >= len(_RETRY_DELAYS_S):
                     raise
                 time.sleep(_RETRY_DELAYS_S[attempt])
                 attempt += 1
+            except AquariusError:
+                raise
+            except Exception as error:
+                if not isinstance(signed, FeeBumpTransactionEnvelope):
+                    raise
+                raise AquariusError(
+                    "Fee bump outcome is unknown. Check the outer transaction hash before retrying.",
+                    signed.hash_hex(),
+                ) from error
 
-    def _send_and_poll(self, signed: TransactionEnvelope) -> ConfirmedTx:
+    def _send_and_poll(self, signed: TransactionEnvelope | FeeBumpTransactionEnvelope) -> ConfirmedTx:
         response = self.server.send_transaction(signed)
+        if isinstance(signed, FeeBumpTransactionEnvelope) and response.hash != signed.hash_hex():
+            raise AquariusError("RPC returned a different fee bump hash", signed.hash_hex())
 
         if response.status == SendTransactionStatus.TRY_AGAIN_LATER:
             raise TxTimeoutError("The network is congested — submission deferred", response.hash)
@@ -469,6 +579,11 @@ class SubmitEngine:
             try:
                 result = TransactionResult.from_xdr(response.error_result_xdr)
                 name = result.result.code.name
+                if name == "txFEE_BUMP_INNER_FAILED" and isinstance(signed, FeeBumpTransactionEnvelope):
+                    pair = result.result.inner_result_pair
+                    # A rejection for a different inner transaction must never trigger re-signing.
+                    if pair.transaction_hash.hash == signed.transaction.inner_transaction_envelope.hash():
+                        name = pair.result.result.code.name
             except Exception:  # noqa: BLE001 — best-effort decode for the message
                 pass
         message = f"Transaction rejected on submission: {name}"
@@ -484,6 +599,13 @@ class SubmitEngine:
             max_attempts=_POLL_ATTEMPTS,
             sleep_strategy=lambda attempt: min(0.5 * max(attempt, 1), _POLL_INTERVAL_S),
         )
+        if getattr(result, "transaction_hash", tx_hash) != tx_hash:
+            raise AquariusError("RPC confirmed a different transaction hash", tx_hash)
+        # Some RPCs echo the requested hash. Bind any returned envelope to the signed bid.
+        if self.fee_bump is not None and getattr(result, "envelope_xdr", None):
+            outer = FeeBumpTransactionEnvelope.from_xdr(result.envelope_xdr, self.passphrase)
+            if outer.hash_hex() != tx_hash:
+                raise AquariusError("RPC returned a different fee bump envelope", tx_hash)
 
         # A failed transaction also applied in its ledger (sequence number,
         # fee), and what usually follows it is a retry that should simulate on
@@ -516,4 +638,4 @@ class SubmitEngine:
         return soroban_meta.return_value if soroban_meta else None
 
 
-__all__ = ["ConfirmedTx", "SubmitEngine", "signer_public_key"]
+__all__ = ["ConfirmedTx", "FeeBump", "SubmitEngine", "signer_public_key"]

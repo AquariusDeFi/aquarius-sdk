@@ -6,6 +6,7 @@ with trustline and friendbot helpers, typed errors, and escape hatches.
 
 from .api import ApiClient, ParsedRoute, parse_find_path_response
 from .assets import XLM, Asset
+from .fee_bump import build_fee_bump
 from .client import AquariusClient, ProviderFeeConfig, Quote, Receipt
 from .collector import ClaimedFees, FeeCollector
 from .concentrated import (
@@ -74,11 +75,13 @@ from .swap_resources import (
 )
 
 from .ice import IceContracts
+from .submit import FeeBump
 from .resource_retry import PreparedSwapWithBudget, SwapResourceRetryEvent, prepare_swap_with_resource_retry
 
 __version__ = "0.8.3"
 
 __all__ = [
+    "build_fee_bump",
     "IceContracts",
     "sell_amount_to_raw",
     "SwapResourceLimits",
@@ -123,6 +126,7 @@ __all__ = [
     "ConcentratedWithdrawResult",
     "DepositResult",
     "FeeCollector",
+    "FeeBump",
     "MAX_TICK",
     "MIN_TICK",
     "PositionRangeStatus",

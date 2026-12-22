@@ -53,13 +53,13 @@ class IceClient:
         if part not in methods:
             raise AquariusError("Unknown ICE balance component")
         value = self._client._read_contract(self._proxy(proxy), methods[part],
-                                            [scval.to_address(owner)], allow_restore=False)
+                                            [scval.to_address(owner)])
         return scval.from_int128(value)
 
     def delegations(self, owner: str, proxy: VotingProxy) -> list[tuple[str, int, int]]:
         """Return each delegate address, fraction and mature credit."""
         value = self._client._read_contract(self._proxy(proxy, voting=True), "delegations",
-                                            [scval.to_address(owner)], allow_restore=False)
+                                            [scval.to_address(owner)])
         result = []
         for row in scval.from_vec(value):
             target, fraction, credit = scval.from_vec(row)

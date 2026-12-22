@@ -12,6 +12,7 @@ from aquarius import (
     AquariusClient,
     AquariusError,
     Asset,
+    FeeBump,
     LimitOrderConfig,
     parse_limit_order_record,
     route_scval_from_swap_chain,
@@ -364,7 +365,8 @@ def test_record_cancel_requires_the_maker_and_uses_canonical_order():
         other_record.cancel()
 
 
-def prepared_client(*, resource_fee=17, resource_headroom=0, instruction_headroom=0, route_format="legacy"):
+def prepared_client(*, resource_fee=17, resource_headroom=0, instruction_headroom=0,
+                    route_format="legacy", fee_bump=None):
     from stellar_sdk import SorobanDataBuilder
     from stellar_sdk.soroban_rpc import AuthMode
     from aquarius.submit import NetworkCompute
@@ -375,6 +377,7 @@ def prepared_client(*, resource_fee=17, resource_headroom=0, instruction_headroo
         limit_orders=LimitOrderConfig(settlement=SETTLEMENT, route_format=route_format), base_fee=100,
         resource_fee_headroom=resource_headroom,
         instruction_headroom=instruction_headroom,
+        fee_bump=fee_bump,
     )
     record = client._parse_limit_order_record(payload)
     client.server.load_account = Mock(side_effect=lambda source: Account(source, 42))
@@ -409,6 +412,26 @@ def test_fill_is_prepared_when_maximum_fee_exceeds_executor_reward():
     assert prepared.maximum_fee == prepared._transaction.transaction.fee
     assert prepared.maximum_fee > record.order.executor_reward_xlm
     client.engine.sign_and_submit.assert_not_called()
+
+
+def test_sponsored_fill_reports_the_outer_bid_and_preserves_maker_auth():
+    sponsor = Keypair.random()
+    budget = 6_000_000_200
+    client, record, filler, _ = prepared_client(
+        resource_fee=budget - 200, fee_bump=FeeBump(budget, sponsor),
+    )
+    prepared = record.prepare_fill(route_xdr())
+    assert prepared.maximum_fee == budget
+    assert prepared._transaction.transaction.fee == 0
+    assert prepared._transaction.to_xdr() == prepared.transaction_xdr
+    assert not prepared._transaction.signatures
+    client.engine.sign_and_submit.assert_not_called()
+    outer = client.engine._sign_for_submission(prepared._transaction, filler)
+    assert outer.transaction.fee == prepared.maximum_fee
+    assert outer.transaction.fee_source.account_id == sponsor.public_key
+    inner = outer.transaction.inner_transaction_envelope
+    assert inner.hash() == prepared._transaction.hash()
+    assert inner.transaction.operations[0].auth[0].to_xdr() == record.authorization.to_xdr()
 
 
 def test_fill_rejects_rpc_auth_without_submission():
