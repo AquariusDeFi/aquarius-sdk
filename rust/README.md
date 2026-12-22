@@ -78,9 +78,36 @@ decoder for the final amount. A preview comes from simulation.
 | Router and API | `client.api()`, `read_contract`, `read_batch`, `prepare_contract_call`, `prepare_operation` |
 | Provider fees and separate recipients | `ProviderFeeConfig`, `quote_with_fee`, `quote_split_with_fee`, `execute_provider_quote` |
 | Collectors | `prepare_deploy_fee_collector`, `fee_collector`, `prepare_claim`, `prepare_claim_and_swap` |
+| Pools and positions | `liquidity_pools_for_pair`, `pool_by_address`, `positions` |
+| Deposits and withdrawals | `Pool::prepare_deposit`, `prepare_withdraw`, `prepare_withdraw_one_coin`, `prepare_withdraw_imbalanced`, `prepare_withdraw_and_claim` |
+| Concentrated liquidity | `position_ranges`, `position_value`, `estimate_position_deposit`, `prepare_withdraw_position`, `prepare_claim_position_fees` |
 | ICE | `client.ice()` for balances, locks, unlocking, withdrawals and delegation |
 | Limit orders | `limit_orders`, `prepare_onchain_placement`, `prepare_cancel`, `prepare_fill`, `fill`, `orders::get_limit_order_fill_operation` |
 | Network and accounts | `latest_ledger`, `wait_for_next_ledger`, `account_info`, `ensure_trustline`, `fund_with_friendbot` (testnet only) |
+
+Use token IDs for unordered deposit amounts. A missing token contributes
+zero. Positional amounts must follow `pool.tokens()`.
+
+```no_run
+use aquarius_sdk::{AquariusClient, Confirmed, Contract, DepositAmounts, Error, Signer};
+use std::time::Duration;
+
+fn deposit(
+    client: &AquariusClient, wallet: &dyn Signer,
+    pool_id: Contract, amounts: &[(Contract, u128)],
+) -> Result<Confirmed, Error> {
+    let timeout = Duration::from_secs(60);
+    let pool = client.pool_by_address(pool_id, None)?;
+    let options = client.options_for_signer(wallet, timeout)?;
+    let prepared = pool.prepare_deposit(DepositAmounts::ByToken(amounts), 100, &options)?;
+    client.execute(&prepared, wallet, timeout)
+}
+```
+
+For concentrated pools, use the range-specific methods on the pool contract.
+Call `prepare` on a deposit estimate to set the guard. Position liquidity is
+read through the pool's `get_user_shares`. The client rejects a generic router
+deposit into a concentrated pool.
 
 ## Limit orders
 
