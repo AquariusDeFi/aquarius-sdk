@@ -143,6 +143,16 @@ aqua.positions()                                 # every pool where the signer h
 
 Deposit and withdrawal guards come from a simulation of the exact call, reduced by `slippage` — quoted-versus-executed drift is bounded the same way as for swaps. Reads (`reserves()`, `pending_rewards()`, `pools_for_pair()`) need no signer.
 
+Pool shares are whole numbers, and a pool rounds the minted shares down but keeps
+the full amounts. That is nothing in a pool where a share is worth about one base
+unit, and it matters where one share is worth a lot. `deposit()` refuses, with an
+`AquariusError`, a deposit that would lose more than 1% of the amount paid to this
+rounding. The error states the loss and about how many times larger the deposit
+should be. The check does not depend on `slippage`: the minimum a deposit
+submits is never below 99 shares, or the full estimate if that is smaller. In a
+stable pool, where an imbalance fee is also charged, the check uses the largest
+possible rounding loss.
+
 A withdraw or claim right after a deposit into a pool with rewards should first
 wait for the next ledger:
 
