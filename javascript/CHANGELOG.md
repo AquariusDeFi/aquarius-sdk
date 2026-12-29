@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `pool.deposit()`, `pool.buildDeposit()` and `pools.create()` refuse a volatile or stable deposit that would lose more than 1% of the amount paid because pool shares are whole numbers. The `AquariusError` states the loss and about how much larger the deposit should be. `slippage` does not affect the check.
+- `pool.deposit()`, `pool.buildDeposit()`, `pools.create()` and `pools.buildCreate()` refuse a volatile or stable deposit that would lose more than 1% of its value because pool shares are whole numbers. The `AquariusError` says about how much larger the deposit should be. `slippage` does not affect the check. The README section "Deposit too small for this pool" explains it.
 - The minimum shares of a volatile or stable deposit are never below 99, or the full estimate if that is smaller. Before, an estimate of one share gave a minimum of zero.
 
 ## 0.8.3

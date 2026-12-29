@@ -128,15 +128,8 @@ await aqua.positions();                               // every pool where the si
 
 Deposit and withdrawal guards come from a simulation of the exact call, reduced by `slippage` — quoted-versus-executed drift is bounded the same way as for swaps. Reads need no signer.
 
-Pool shares are whole numbers, and a pool rounds the minted shares down but keeps
-the full amounts. That is nothing in a pool where a share is worth about one base
-unit, and it matters where one share is worth a lot. `deposit()` / `buildDeposit()` refuses, with an
-`AquariusError`, a deposit that would lose more than 1% of the amount paid to this
-rounding. The error states the loss and about how many times larger the deposit
-should be. The check does not depend on `slippage`: the minimum a deposit
-submits is never below 99 shares, or the full estimate if that is smaller. In a
-stable pool, where an imbalance fee is also charged, the check uses the largest
-possible rounding loss.
+A volatile or stable deposit that is too small for the pool is refused: see
+[Deposit too small for this pool](#deposit-too-small-for-this-pool).
 
 A withdraw or claim right after a deposit into a pool with rewards should first
 wait for the next ledger:
@@ -162,6 +155,60 @@ latest ledger observed; it rejects with `AquariusError` after `timeoutMs`
 in one request. A pool the indexer has not picked up yet cannot be resolved
 from an address alone — pass the pair and it is discovered on-chain instead:
 `byAddress(address, { tokens: [XLM, AQUA] })`.
+
+### Deposit too small for this pool
+
+`pool.deposit()`, `pool.buildDeposit()`, `pools.create()` and
+`pools.buildCreate()` throw an `AquariusError` before anything is signed when a
+volatile or stable deposit would lose more than 1% of its value to share rounding:
+
+```
+Deposit too small for this pool; try about 9 times as much.
+```
+
+**Why it happens.** Pool shares are whole numbers. A pool charges a deposit in
+full but credits only whole shares: a deposit worth 10.5 shares mints 10, and the
+remainder stays in the pool. Usually a share is worth about one base unit and the
+remainder is nothing. Where one share is worth a lot, the remainder can be a
+noticeable part of a small deposit.
+
+**What the 1% is measured against.** The loss is the part of the charged amounts
+that the minted shares would not redeem right after the deposit. With `T` shares
+in the pool before the deposit, a deposit worth `s + f` shares (`f` is the part
+below one share) mints `s` and loses the fraction `f * T / ((T + s) * (s + f))`.
+That is always less than `T / ((T + s) * (s + 1))`.
+
+- **Volatile pools** use the exact loss. Both tokens are charged in the pool
+  ratio, so the SDK compares what the shares redeem with what is paid, token by
+  token.
+- **Stable pools** use the upper bound. They accept any token ratio and charge an
+  imbalance fee, and the bound keeps that fee from being counted as rounding. A
+  very small deposit can therefore be refused even if its actual loss is lower.
+
+A deposit that mints 99 shares or more is always accepted, because share rounding
+then costs less than 1% of it in any pool. The first deposit into an empty pool is
+accepted too: it owns the whole pool.
+
+**What to do.** Deposit more, or use another pool for the pair. The number in the
+error is the approximate size to try as a multiple of the amounts you passed: "9
+times as much" means about `9 * amounts`, not nine times on top of them. It is the
+size at which the largest possible loss falls to 1%, so a smaller increase can also
+pass. The error has no number when the deposit would not mint even one share.
+
+**Slippage does not affect the check.** `slippage` covers a pool that moves after
+the simulation; this check covers what the simulated deposit itself is worth.
+Raising `slippage` does not let a refused deposit through. The minimum shares sent
+with a deposit are the simulated shares reduced by `slippage`, but never below 99,
+or below the full simulated amount if that is smaller.
+
+**Extra reads.** The SDK reads the pool's share supply and reserves only when the
+simulated deposit mints fewer than 99 shares. Other deposits make
+no additional calls. `pools.create()` and `pools.buildCreate()` read them with one
+more simulation, under the same condition.
+
+**Not covered.** Concentrated pools do not use this check: position deposits have
+their own minimum-liquidity guard, and `pool.deposit()` does not accept
+concentrated pools.
 
 ### Withdrawing through the pool, with claims
 
@@ -242,8 +289,8 @@ and the `Pool` it will create. The SDK then simulates the entire `init +
 deposit` batch and derives a minimum share/liquidity amount from that result.
 The final invocation and its authorization both carry this guard. If init
 resolves an existing pool, the same guard applies to the deposit into it, and a
-volatile or stable deposit too small for that pool's share price is refused as
-in `pool.deposit()`.
+volatile or stable deposit that is [too small for that pool](#deposit-too-small-for-this-pool)
+is refused.
 `slippage` must be a finite fraction in `[0, 1)`; a positive estimate always
 keeps a minimum of at least one base unit.
 
