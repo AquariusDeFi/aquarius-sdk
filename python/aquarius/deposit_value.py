@@ -1,9 +1,9 @@
 """The value guard of a deposit into a volatile or stable pool.
 
 Pool shares are whole numbers: a pool charges the full amounts and rounds the
-minted shares down, so the part of a deposit below one share goes to the shares
-that already exist. With ``supply`` existing shares, a deposit worth
-``minted + f`` shares (``0 <= f < 1``) loses the fraction
+minted shares down, so the part of a deposit below one share stays in the pool.
+With ``supply`` existing shares, a deposit worth ``minted + f`` shares
+(``0 <= f < 1``) loses the fraction
 ``f * supply / ((supply + minted) * (minted + f))`` of what it pays, which is
 always below ``supply / ((supply + minted) * (minted + 1))``.
 """
@@ -37,33 +37,24 @@ def check_deposit_value(
     def largest_loss(shares: int) -> Fraction:
         return Fraction(supply, (supply + shares) * (shares + 1))
 
-    loss = largest_loss(minted)
-    if loss <= _MAX_LOSS:
+    if largest_loss(minted) <= _MAX_LOSS:
         return
-    if pool_type == "volatile":
-        # Both tokens are charged in the pool ratio, so what the minted shares
-        # redeem is comparable with the payment token by token. A stable pool
-        # takes any ratio and charges an imbalance fee, so there the bound decides.
-        loss = max((
-            Fraction(paid * supply - minted * reserve, paid * (supply + minted))
-            for paid, reserve in zip(amounts, reserves) if paid > 0
-        ), default=Fraction(0))
-        if loss <= _MAX_LOSS:
-            return
+    # A volatile pool charges both tokens in the pool ratio, so what the minted
+    # shares redeem is comparable with the payment token by token. A stable pool
+    # takes any ratio and charges an imbalance fee, so there the bound decides.
+    if pool_type == "volatile" and not any(
+        paid * supply - minted * reserve > _MAX_LOSS * paid * (supply + minted)
+        for paid, reserve in zip(amounts, reserves)
+    ):
+        return
 
-    advice = "Deposit a larger amount"
+    advice = ""
     if minted > 0:
         enough = minted
         while largest_loss(enough) > _MAX_LOSS:
             enough += 1
-        times = (enough + minted - 1) // minted
-        advice = f"Deposit about {times} times as much"
-    hundredths = int(loss * 10_000)
-    raise AquariusError(
-        f"Deposit too small for this pool: it would lose {'' if pool_type == 'volatile' else 'up to '}"
-        f"{hundredths // 100}.{hundredths % 100:02d}% to share rounding "
-        f"(limit {int(_MAX_LOSS * 100)}%). {advice}."
-    )
+        advice = f"; try about {(enough + minted - 1) // minted} times as much"
+    raise AquariusError(f"Deposit too small for this pool{advice}.")
 
 
 def minimum_shares(estimated: int, slippage: float) -> int:
