@@ -51,9 +51,7 @@ function assertRefused(state) {
   return error => {
     assert.ok(error instanceof AquariusError, error.stack);
     assert.ok(!(error instanceof SlippageError)); // retrying the same amounts does not help
-    assert.match(error.message, /too small for the pool's share price/);
-    assert.ok(error.message.includes(`${state.loss} of the amount paid`), error.message);
-    assert.ok(error.message.includes(state.advice), error.message);
+    assert.equal(error.message, state.message);
     return true;
   };
 }

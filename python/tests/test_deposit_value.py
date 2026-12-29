@@ -66,11 +66,10 @@ def test_deposit_accepts(state):
 @pytest.mark.parametrize("state", CASES["refused"], ids=lambda s: s["name"])
 def test_deposit_refuses(state):
     pool, _, writes = _pool_in(state)
-    with pytest.raises(AquariusError, match="too small for the pool's share price") as caught:
+    with pytest.raises(AquariusError) as caught:
         _deposit(pool, state)
     assert not isinstance(caught.value, SlippageError)  # retrying the same amounts does not help
-    assert f"{state['loss']} of the amount paid" in str(caught.value)
-    assert state["advice"] in str(caught.value)
+    assert str(caught.value) == state["message"]
     assert writes == []
 
 

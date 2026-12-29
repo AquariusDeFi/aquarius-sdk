@@ -63,14 +63,13 @@ export function checkDepositValue(deposit: {
     let enough = minted;
     while (exceedsLimit(largestLoss(enough))) enough++;
     const times = (enough + minted - 1n) / minted;
-    advice = `Depositing about ${times} times these amounts should be enough`;
+    advice = `Deposit about ${times} times as much`;
   }
   const hundredths = (loss[0] * 10_000n) / loss[1];
   const percent = `${hundredths / 100n}.${String(hundredths % 100n).padStart(2, "0")}%`;
   throw new AquariusError(
-    "This deposit is too small for the pool's share price: shares are whole numbers, so it " +
-      `would mint ${minted} and lose ${type === "volatile" ? "" : "up to "}${percent} of the ` +
-      `amount paid to rounding (the limit is ${MAX_LOSS_BPS / 100n}%). ${advice}, or use another pool.`,
+    `Deposit too small for this pool: it would lose ${type === "volatile" ? "" : "up to "}${percent} ` +
+      `to share rounding (limit ${MAX_LOSS_BPS / 100n}%). ${advice}.`,
   );
 }
 

@@ -57,13 +57,12 @@ def check_deposit_value(
         while largest_loss(enough) > _MAX_LOSS:
             enough += 1
         times = (enough + minted - 1) // minted
-        advice = f"Depositing about {times} times these amounts should be enough"
+        advice = f"Deposit about {times} times as much"
     hundredths = int(loss * 10_000)
     raise AquariusError(
-        "This deposit is too small for the pool's share price: shares are whole numbers, so it "
-        f"would mint {minted} and lose {'' if pool_type == 'volatile' else 'up to '}"
-        f"{hundredths // 100}.{hundredths % 100:02d}% of the amount paid to rounding "
-        f"(the limit is {int(_MAX_LOSS * 100)}%). {advice}, or use another pool."
+        f"Deposit too small for this pool: it would lose {'' if pool_type == 'volatile' else 'up to '}"
+        f"{hundredths // 100}.{hundredths % 100:02d}% to share rounding "
+        f"(limit {int(_MAX_LOSS * 100)}%). {advice}."
     )
 
 

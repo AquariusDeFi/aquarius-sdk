@@ -56,42 +56,42 @@
     {
       "name": "1.9 shares over one existing share",
       "type": "volatile", "supply": "1", "reserves": ["10000000000", "20000000000"],
-      "charged": ["19000000000", "38000000000"], "minted": "1", "loss": "lose 23.68%", "advice": "about 9 times"
+      "charged": ["19000000000", "38000000000"], "minted": "1", "message": "Deposit too small for this pool: it would lose 23.68% to share rounding (limit 1%). Deposit about 9 times as much."
     },
     {
       "name": "just under two shares over 100 existing shares",
       "type": "volatile", "supply": "100", "reserves": ["100000000000", "100000000000"],
-      "charged": ["1999999999", "1999999999"], "minted": "1", "loss": "lose 49.50%", "advice": "about 62 times"
+      "charged": ["1999999999", "1999999999"], "minted": "1", "message": "Deposit too small for this pool: it would lose 49.50% to share rounding (limit 1%). Deposit about 62 times as much."
     },
     {
       "name": "the same state with the slippage at 100%",
       "type": "volatile", "supply": "100", "reserves": ["100000000000", "100000000000"],
-      "charged": ["1999999999", "1999999999"], "minted": "1", "slippage": 1, "loss": "lose 49.50%", "advice": "about 62 times"
+      "charged": ["1999999999", "1999999999"], "minted": "1", "slippage": 1, "message": "Deposit too small for this pool: it would lose 49.50% to share rounding (limit 1%). Deposit about 62 times as much."
     },
     {
       "name": "one share over 100 in a stable pool",
       "type": "stable", "supply": "100", "reserves": ["50000000000", "50000000000"],
-      "charged": ["1999999999", "0"], "minted": "1", "loss": "lose up to 49.50%", "advice": "about 62 times"
+      "charged": ["1999999999", "0"], "minted": "1", "message": "Deposit too small for this pool: it would lose up to 49.50% to share rounding (limit 1%). Deposit about 62 times as much."
     },
     {
       "name": "one base unit over the 1% limit",
       "type": "volatile", "supply": "1", "reserves": ["9800000000", "9800000000"],
-      "charged": ["10000000001", "10000000001"], "minted": "1", "loss": "lose 1.00%", "advice": "about 9 times"
+      "charged": ["10000000001", "10000000001"], "minted": "1", "message": "Deposit too small for this pool: it would lose 1.00% to share rounding (limit 1%). Deposit about 9 times as much."
     },
     {
       "name": "eight stable shares over one",
       "type": "stable", "supply": "1", "reserves": ["5000000000", "5000000000"],
-      "charged": ["44000000000", "44000000000"], "minted": "8", "loss": "lose up to 1.23%", "advice": "about 2 times"
+      "charged": ["44000000000", "44000000000"], "minted": "8", "message": "Deposit too small for this pool: it would lose up to 1.23% to share rounding (limit 1%). Deposit about 2 times as much."
     },
     {
       "name": "98 stable shares over a large supply",
       "type": "stable", "supply": "1000000000000", "reserves": ["500000000000000000", "500000000000000000"],
-      "charged": ["49400000", "49400000"], "minted": "98", "loss": "lose up to 1.01%", "advice": "about 2 times"
+      "charged": ["49400000", "49400000"], "minted": "98", "message": "Deposit too small for this pool: it would lose up to 1.01% to share rounding (limit 1%). Deposit about 2 times as much."
     },
     {
       "name": "less than one share",
       "type": "volatile", "supply": "1", "reserves": ["10000000000", "20000000000"],
-      "charged": ["5000000000", "10000000000"], "minted": "0", "loss": "lose 100.00%", "advice": "Deposit a larger amount"
+      "charged": ["5000000000", "10000000000"], "minted": "0", "message": "Deposit too small for this pool: it would lose 100.00% to share rounding (limit 1%). Deposit a larger amount."
     }
   ]
 }
