@@ -21,6 +21,7 @@ from .concentrated import (
     snap_tick,
     tick_from_price,
 )
+from .deposit_value import SAFE_MINTED_SHARES, check_deposit_value, minimum_shares
 from .errors import AquariusError, SlippageError
 
 # On-chain pool_type symbols -> the names the documentation uses.
@@ -164,7 +165,9 @@ class Pool:
         (missing pool tokens default to 0), or a list in sorted-token order.
 
         The minted-shares guard comes from a simulation of this exact deposit,
-        reduced by `slippage`.
+        reduced by `slippage`. Shares are whole numbers: a deposit too small
+        for the pool's share price, which would lose more than 1% of the amount
+        paid to rounding, is refused whatever the slippage.
         """
         if self.type == "concentrated":
             raise AquariusError(
@@ -176,7 +179,12 @@ class Pool:
         estimated_amounts, estimated_shares = parse_deposit_result(
             self._simulate_write("deposit", self._deposit_args(desired, 0))
         )
-        min_shares = estimated_shares * round((1 - slippage) * 10_000) // 10_000
+        if estimated_shares < SAFE_MINTED_SHARES:
+            check_deposit_value(
+                pool_type=self.type, amounts=estimated_amounts, minted=estimated_shares,
+                supply=self.total_shares(), reserves=self.reserves(),
+            )
+        min_shares = minimum_shares(estimated_shares, slippage)
         user = scval.to_address(self._client._read_source(require_signer=True))
         # Pools pull desired input and refund excess. Volatile pools also
         # transfer zero amounts; stable pools skip them.

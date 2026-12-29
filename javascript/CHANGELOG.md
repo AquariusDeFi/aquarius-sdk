@@ -1,5 +1,10 @@
 # JavaScript SDK changelog
 
+## Unreleased
+
+- `pool.deposit()`, `pool.buildDeposit()`, `pools.create()` and `pools.buildCreate()` refuse a volatile or stable deposit that would lose more than 1% of its value because pool shares are whole numbers. The `AquariusError` says "Deposit too small for this pool."; the README section of that name explains the check and how to size a deposit. `slippage` does not affect it.
+- The minimum shares of a volatile or stable deposit are never below 99, or the full estimate if that is smaller. Before, an estimate of one share gave a minimum of zero.
+
 ## 0.8.3
 
 - `prepareFill()` no longer refuses a limit-order fill whose maximum transaction fee is at or above the order's execution reward. `maximumFee` still reports the assembled transaction's maximum fee.
