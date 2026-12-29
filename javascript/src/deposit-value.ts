@@ -38,23 +38,13 @@ export function checkDepositValue(deposit: {
 }): void {
   const { type, amounts, minted, supply, reserves } = deposit;
   if (supply === 0n) return; // the first deposit owns the whole pool
-  const mayExceedLimit = (shares: bigint) =>
-    exceedsLimit(supply, (supply + shares) * (shares + 1n));
-
-  if (!mayExceedLimit(minted)) return;
+  if (!exceedsLimit(supply, (supply + minted) * (minted + 1n))) return;
   // A volatile pool charges both tokens in the pool ratio, so what the minted
   // shares redeem is comparable with the payment token by token. A stable pool
   // takes any ratio and charges an imbalance fee, so there the bound decides.
   if (type === "volatile" && !amounts.some((paid, i) =>
     exceedsLimit(paid * supply - minted * reserves[i], paid * (supply + minted)))) return;
-
-  let advice = "";
-  if (minted > 0n) {
-    let enough = minted;
-    while (mayExceedLimit(enough)) enough++;
-    advice = `; try about ${(enough + minted - 1n) / minted} times as much`;
-  }
-  throw new AquariusError(`Deposit too small for this pool${advice}.`);
+  throw new AquariusError("Deposit too small for this pool.");
 }
 
 /**

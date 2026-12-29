@@ -172,7 +172,7 @@ its own.
 volatile or stable deposit would lose more than 1% of its value to share rounding:
 
 ```
-Deposit too small for this pool; try about 9 times as much.
+Deposit too small for this pool.
 ```
 
 **Why it happens.** Pool shares are whole numbers. A pool charges a deposit in
@@ -198,11 +198,24 @@ A deposit that mints 99 shares or more is always accepted, because share roundin
 then costs less than 1% of it in any pool. The first deposit into an empty pool is
 accepted too: it owns the whole pool.
 
-**What to do.** Deposit more, or use another pool for the pair. The number in the
-error is the approximate size to try as a multiple of the amounts you passed: "9
-times as much" means about `9 * amounts`, not nine times on top of them. It is the
-size at which the largest possible loss falls to 1%, so a smaller increase can also
-pass. The error has no number when the deposit would not mint even one share.
+**What to do.** Deposit more, or use another pool for the pair. A deposit that mints
+at least 99 shares always passes. To see how large that is, read the pool: one
+share is worth about the reserves divided by the total shares. For a pool of two
+tokens, these amounts are in the pool ratio and mint about 110 shares, a small
+margin over 99:
+
+```python
+reserve_a, reserve_b = pool.reserves()           # sorted-token order
+total_shares = pool.total_shares()
+amounts = [
+    reserve_a * 110 // total_shares + 1,
+    reserve_b * 110 // total_shares + 1,
+]                                                # pass to pool.deposit(amounts)
+```
+
+In a volatile pool a deposit mints about `amount * total_shares / reserve` shares,
+taking the token for which this is the lowest. A smaller deposit can also pass when
+its loss is within 1%.
 
 **Slippage does not affect the check.** `slippage` covers a pool that moves after
 the simulation; this check covers what the simulated deposit itself is worth.
@@ -211,8 +224,8 @@ with a deposit are the simulated shares reduced by `slippage`, but never below 9
 or below the full simulated amount if that is smaller.
 
 **Extra reads.** The SDK reads the pool's share supply and reserves only when the
-simulated deposit mints fewer than 99 shares. Other deposits make
-no additional calls.
+simulated deposit mints fewer than 99 shares. Other deposits make no additional
+calls.
 
 **Not covered.** Concentrated pools do not use this check: position deposits have
 their own minimum-liquidity guard, and `pool.deposit()` does not accept

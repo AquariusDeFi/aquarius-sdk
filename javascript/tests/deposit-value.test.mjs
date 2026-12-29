@@ -47,13 +47,11 @@ function poolIn(state) {
 
 const params = state => ({ amounts: state.charged.map(BigInt), slippage: state.slippage });
 
-function assertRefused(state) {
-  return error => {
-    assert.ok(error instanceof AquariusError, error.stack);
-    assert.ok(!(error instanceof SlippageError)); // retrying the same amounts does not help
-    assert.equal(error.message, state.message);
-    return true;
-  };
+function assertRefused(error) {
+  assert.ok(error instanceof AquariusError, error.stack);
+  assert.ok(!(error instanceof SlippageError)); // retrying the same amounts does not help
+  assert.equal(error.message, "Deposit too small for this pool.");
+  return true;
 }
 
 for (const state of CASES.accepted) {
@@ -71,8 +69,8 @@ for (const state of CASES.accepted) {
 for (const state of CASES.refused) {
   test(`deposit refuses ${state.name}`, async () => {
     const { pool, writes } = poolIn(state);
-    await assert.rejects(pool.buildDeposit(params(state)), assertRefused(state));
-    await assert.rejects(pool.deposit(params(state)), assertRefused(state));
+    await assert.rejects(pool.buildDeposit(params(state)), assertRefused);
+    await assert.rejects(pool.deposit(params(state)), assertRefused);
     assert.equal(writes.length, 0);
   });
 }
@@ -112,7 +110,7 @@ for (const state of CASES.accepted.filter(s => s.slippage === undefined)) {
 for (const state of CASES.refused.filter(s => s.slippage === undefined && s.minted !== "0")) {
   test(`pools.create refuses ${state.name}`, async () => {
     const { client, batches } = creatingClient(state);
-    await assert.rejects(client.pools.buildCreate(creation(state)), assertRefused(state));
+    await assert.rejects(client.pools.buildCreate(creation(state)), assertRefused);
     assert.equal(batches.length, 0);
   });
 }

@@ -69,7 +69,7 @@ def test_deposit_refuses(state):
     with pytest.raises(AquariusError) as caught:
         _deposit(pool, state)
     assert not isinstance(caught.value, SlippageError)  # retrying the same amounts does not help
-    assert str(caught.value) == state["message"]
+    assert str(caught.value) == "Deposit too small for this pool."
     assert writes == []
 
 

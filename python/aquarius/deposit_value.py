@@ -33,11 +33,7 @@ def check_deposit_value(
     """
     if supply == 0:
         return  # the first deposit owns the whole pool
-
-    def largest_loss(shares: int) -> Fraction:
-        return Fraction(supply, (supply + shares) * (shares + 1))
-
-    if largest_loss(minted) <= _MAX_LOSS:
+    if Fraction(supply, (supply + minted) * (minted + 1)) <= _MAX_LOSS:
         return
     # A volatile pool charges both tokens in the pool ratio, so what the minted
     # shares redeem is comparable with the payment token by token. A stable pool
@@ -48,13 +44,7 @@ def check_deposit_value(
     ):
         return
 
-    advice = ""
-    if minted > 0:
-        enough = minted
-        while largest_loss(enough) > _MAX_LOSS:
-            enough += 1
-        advice = f"; try about {(enough + minted - 1) // minted} times as much"
-    raise AquariusError(f"Deposit too small for this pool{advice}.")
+    raise AquariusError("Deposit too small for this pool.")
 
 
 def minimum_shares(estimated: int, slippage: float) -> int:
