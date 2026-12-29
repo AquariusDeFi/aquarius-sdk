@@ -16,6 +16,7 @@ import {
   delegationError,
   undelegateCalls,
 } from "./delegation.js";
+import { SAFE_MINTED_SHARES, checkDepositValue, minimumShares } from "./deposit-value.js";
 import { AquariusError, SlippageError, classifyContractError } from "./errors.js";
 import { CollectorContext, FeeCollector } from "./collector.js";
 import {
@@ -1028,9 +1029,27 @@ export class AquariusClient {
     ) {
       throw new AquariusError("Pool creation simulation returned no positive shares/liquidity");
     }
-    const factor = BigInt(Math.round((1 - slippage) * 10_000));
-    const minimum = (deposit[1] * factor) / 10_000n;
-    return planFor(minimum > 0n ? minimum : 1n);
+    if (params.type === "concentrated") {
+      const factor = BigInt(Math.round((1 - slippage) * 10_000));
+      const minimum = (deposit[1] * factor) / 10_000n;
+      return planFor(minimum > 0n ? minimum : 1n);
+    }
+    const [amounts, minted] = deposit as [bigint[], bigint];
+    if (minted < SAFE_MINTED_SHARES) {
+      // The pool may exist only inside this batch, so its state is read there.
+      const reads = ["get_total_shares", "get_reserves"].map(fn => ({
+        contractId: poolAddress, fn, args: [],
+      }));
+      const state = await this.engine.read(user, () =>
+        batchOperation(
+          this.network.batch, user, [preview.calls[0], ...reads], [preview.auth[0]], true,
+        ),
+      );
+      const [, supply, reserves] = batchResults(state, 3).map(scValToNative) as
+        [unknown, bigint, bigint[]];
+      checkDepositValue({ type: params.type, amounts, minted, supply, reserves });
+    }
+    return planFor(minimumShares(minted, slippage));
   }
 
   // -- claims across pools -------------------------------------------------------------

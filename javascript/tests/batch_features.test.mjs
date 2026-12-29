@@ -397,8 +397,11 @@ function creatingClient(minted = 1_000n) {
     const invocation = op.body.invokeHostFunctionOp.hostFunction.invokeContract;
     if (invocation.functionName.toString() !== "batch") return initResult;
     const calls = scValToNative(invocation.args[1]);
-    assert.equal(calls.length, 2);
     assert.match(calls[0][1], /^init_/);
+    if (calls[1][1] === "get_total_shares") { // the state of a pool that init just created
+      return xdr.ScVal.scvVec([initResult, u128(0n), xdr.ScVal.scvVec([u128(0n), u128(0n)])]);
+    }
+    assert.equal(calls.length, 2);
     assert.match(calls[1][1], /^deposit/);
     return xdr.ScVal.scvVec([
       initResult,

@@ -1,0 +1,97 @@
+{
+  "note": "Synthetic pool states before a deposit, with what the pool charges and mints. Amounts are decimal strings in base units.",
+  "accepted": [
+    {
+      "name": "a healthy volatile pool",
+      "type": "volatile", "supply": "3000000000000", "reserves": ["1000000000000", "9000000000000"],
+      "charged": ["500000001", "4500000009"], "minted": "1500000003", "min_shares": "1485000002", "reads_state": false
+    },
+    {
+      "name": "an imbalanced deposit into a healthy stable pool",
+      "type": "stable", "supply": "2000000000000", "reserves": ["1000000000000", "1000000000000"],
+      "charged": ["1000000000", "0"], "minted": "999700000", "min_shares": "989703000", "reads_state": false
+    },
+    {
+      "name": "the first deposit into an empty pool",
+      "type": "volatile", "supply": "0", "reserves": ["0", "0"],
+      "charged": ["500000000", "2000000000"], "minted": "1000000000", "min_shares": "990000000", "reads_state": false
+    },
+    {
+      "name": "a small first deposit into an empty volatile pool",
+      "type": "volatile", "supply": "0", "reserves": ["0", "0"],
+      "charged": ["5", "20"], "minted": "10", "min_shares": "10", "reads_state": true
+    },
+    {
+      "name": "a small first deposit into an empty stable pool",
+      "type": "stable", "supply": "0", "reserves": ["0", "0"],
+      "charged": ["5", "5"], "minted": "10", "min_shares": "10", "reads_state": true
+    },
+    {
+      "name": "a volatile deposit worth exactly one share",
+      "type": "volatile", "supply": "100", "reserves": ["100000000000", "100000000000"],
+      "charged": ["1000000000", "1000000000"], "minted": "1", "min_shares": "1", "reads_state": true
+    },
+    {
+      "name": "a volatile deposit losing exactly 1%",
+      "type": "volatile", "supply": "1", "reserves": ["9800000000", "9800000000"],
+      "charged": ["10000000000", "10000000000"], "minted": "1", "min_shares": "1", "reads_state": true
+    },
+    {
+      "name": "a stable deposit losing at most 1% with nine shares over one",
+      "type": "stable", "supply": "1", "reserves": ["5000000000", "5000000000"],
+      "charged": ["49000000000", "49000000000"], "minted": "9", "min_shares": "9", "reads_state": true
+    },
+    {
+      "name": "99 shares are enough for any supply",
+      "type": "stable", "supply": "1000000000000", "reserves": ["500000000000000000", "500000000000000000"],
+      "charged": ["49900000", "49900000"], "minted": "99", "min_shares": "99", "reads_state": false
+    },
+    {
+      "name": "the slippage cannot take the minimum below 99 shares",
+      "type": "volatile", "supply": "3000000000000", "reserves": ["1000000000000", "9000000000000"],
+      "charged": ["500000001", "4500000009"], "minted": "1500000003", "slippage": 1, "min_shares": "99", "reads_state": false
+    }
+  ],
+  "refused": [
+    {
+      "name": "1.9 shares over one existing share",
+      "type": "volatile", "supply": "1", "reserves": ["10000000000", "20000000000"],
+      "charged": ["19000000000", "38000000000"], "minted": "1", "loss": "lose 23.68%", "advice": "about 9 times"
+    },
+    {
+      "name": "just under two shares over 100 existing shares",
+      "type": "volatile", "supply": "100", "reserves": ["100000000000", "100000000000"],
+      "charged": ["1999999999", "1999999999"], "minted": "1", "loss": "lose 49.50%", "advice": "about 62 times"
+    },
+    {
+      "name": "the same state with the slippage at 100%",
+      "type": "volatile", "supply": "100", "reserves": ["100000000000", "100000000000"],
+      "charged": ["1999999999", "1999999999"], "minted": "1", "slippage": 1, "loss": "lose 49.50%", "advice": "about 62 times"
+    },
+    {
+      "name": "one share over 100 in a stable pool",
+      "type": "stable", "supply": "100", "reserves": ["50000000000", "50000000000"],
+      "charged": ["1999999999", "0"], "minted": "1", "loss": "lose up to 49.50%", "advice": "about 62 times"
+    },
+    {
+      "name": "one base unit over the 1% limit",
+      "type": "volatile", "supply": "1", "reserves": ["9800000000", "9800000000"],
+      "charged": ["10000000001", "10000000001"], "minted": "1", "loss": "lose 1.00%", "advice": "about 9 times"
+    },
+    {
+      "name": "eight stable shares over one",
+      "type": "stable", "supply": "1", "reserves": ["5000000000", "5000000000"],
+      "charged": ["44000000000", "44000000000"], "minted": "8", "loss": "lose up to 1.23%", "advice": "about 2 times"
+    },
+    {
+      "name": "98 stable shares over a large supply",
+      "type": "stable", "supply": "1000000000000", "reserves": ["500000000000000000", "500000000000000000"],
+      "charged": ["49400000", "49400000"], "minted": "98", "loss": "lose up to 1.01%", "advice": "about 2 times"
+    },
+    {
+      "name": "less than one share",
+      "type": "volatile", "supply": "1", "reserves": ["10000000000", "20000000000"],
+      "charged": ["5000000000", "10000000000"], "minted": "0", "loss": "lose 100.00%", "advice": "Deposit a larger amount"
+    }
+  ]
+}

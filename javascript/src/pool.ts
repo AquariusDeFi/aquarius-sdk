@@ -25,6 +25,7 @@ import {
   snapTick,
   tickFromPrice,
 } from "./concentrated.js";
+import { SAFE_MINTED_SHARES, checkDepositValue, minimumShares } from "./deposit-value.js";
 import { AquariusError, SlippageError } from "./errors.js";
 import { ConfirmedTx } from "./submit.js";
 
@@ -301,7 +302,10 @@ export class Pool {
 
   /**
    * Deposit liquidity. The minted-shares guard comes from a simulation of this
-   * exact deposit, reduced by `slippage` (default 1%).
+   * exact deposit, reduced by `slippage` (default 1%). Shares are whole
+   * numbers: a deposit too small for the pool's share price, which would lose
+   * more than 1% of the amount paid to rounding, is refused whatever the
+   * slippage.
    */
   async deposit(params: { amounts: DepositAmounts; slippage?: number }): Promise<DepositResult> {
     const { args, auth } = await this.depositPlan(params);
@@ -332,12 +336,15 @@ export class Pool {
       );
     }
     const desired = resolveAmounts(params.amounts, this.tokens, this.ctx.passphrase);
-    const factor = BigInt(Math.round((1 - (params.slippage ?? 0.01)) * 10_000));
 
-    const estimated = scValToNative(
+    const [amounts, minted] = scValToNative(
       await this.simulateWrite("deposit", this.depositArgs(desired, 0n)),
     ) as [bigint[], bigint];
-    const minShares = (estimated[1] * factor) / 10_000n;
+    if (minted < SAFE_MINTED_SHARES) {
+      const [supply, reserves] = await Promise.all([this.totalShares(), this.reserves()]);
+      checkDepositValue({ type: this.type, amounts, minted, supply, reserves });
+    }
+    const minShares = minimumShares(minted, params.slippage ?? 0.01);
 
     const user = new Address(this.ctx.readSource(true)).toScVal();
     const args = [user, ...this.depositArgs(desired, minShares)];
